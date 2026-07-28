@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result};
-use link_types::{CollectionPolicy, ProviderManifest};
+use link_types::{CollectionPolicy, MdceEntry, ProviderManifest, Visibility};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
@@ -145,6 +145,89 @@ fn new_token() -> String {
     hex::encode(bytes)
 }
 
+// ---------------------------------------------------------------------------
+// Authorized entry push
+// ---------------------------------------------------------------------------
+
+/// Everything needed to write one catalog entry.
+///
+/// The daemon's tokenless agent path fills this with `Safe` and no provider;
+/// a provider fills it with its already-clamped visibility and its own id.
+#[derive(Debug, Clone)]
+pub struct EntryDraft {
+    pub scope: String,
+    pub key: String,
+    pub text: String,
+    pub visibility: Visibility,
+    pub tags: Vec<String>,
+    pub provider: Option<String>,
+}
+
+/// Store the payload as a blob and upsert its catalog entry.
+///
+/// Authorization happens *before* this: the HTTP handler checks the token
+/// header, the connector holds its own. This function trusts the visibility
+/// it is handed, which is exactly why every caller must reach it through a
+/// path that has already clamped that visibility to a collection ceiling.
+pub async fn push_entry(node: &crate::LinkNode, draft: EntryDraft) -> Result<MdceEntry> {
+    let previous = node.catalog.get(&draft.scope, &draft.key)?;
+    let vector_clock = previous
+        .as_ref()
+        .map(|entry| entry.vector_clock + 1)
+        .unwrap_or(1);
+
+    let temp_path = temp_push_path(node)?;
+    tokio::fs::write(&temp_path, draft.text.as_bytes())
+        .await
+        .with_context(|| format!("writing temporary push blob {}", temp_path.display()))?;
+    let add_result = node.blobs.add_path(&temp_path).await;
+    let _ = tokio::fs::remove_file(&temp_path).await;
+    let (content_hash, content_size) = add_result?;
+
+    let modified_at = unix_now()?;
+    let entry = MdceEntry {
+        id: previous
+            .map(|entry| entry.id)
+            .unwrap_or_else(|| new_entry_id(node, modified_at)),
+        scope: draft.scope,
+        key: draft.key,
+        content_hash,
+        content_size,
+        origin_device_id: node.identity.node_id_string(),
+        vector_clock,
+        modified_at,
+        ttl_seconds: None,
+        tags: draft.tags,
+        visibility: draft.visibility,
+        provider: draft.provider,
+        derived_from: None,
+        deleted: false,
+    };
+    node.catalog.upsert(&entry)?;
+    Ok(entry)
+}
+
+fn temp_push_path(node: &crate::LinkNode) -> Result<PathBuf> {
+    let dir = node.config.data_dir.join("agent-api-tmp");
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir.join(format!("push-{}-{}.txt", std::process::id(), unix_now()?)))
+}
+
+fn unix_now() -> Result<u64> {
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .context("system clock is before the Unix epoch")?
+        .as_secs())
+}
+
+fn new_entry_id(node: &crate::LinkNode, modified_at: u64) -> String {
+    format!(
+        "local-{}-{modified_at}-{}",
+        node.identity.node_id_string(),
+        std::process::id()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,6 +342,57 @@ mod tests {
             !on_disk.contains(&token),
             "a leaked providers.json must not hand over working tokens"
         );
+    }
+
+    #[tokio::test]
+    async fn a_pushed_entry_carries_its_visibility_provider_and_tags() {
+        let guard = tempdir::Guard::new();
+        let node = crate::LinkNode::start(crate::Config::at(guard.path().join("node")))
+            .await
+            .unwrap();
+
+        let entry = push_entry(
+            &node,
+            EntryDraft {
+                scope: "vault/alpha/journal".into(),
+                key: "2026-07-28.md".into(),
+                text: "# today".into(),
+                visibility: Visibility::MeshLocked,
+                tags: vec!["daily".into()],
+                provider: Some("vault-alpha".into()),
+            },
+        )
+        .await
+        .unwrap();
+
+        // The old push hardcoded Safe / no tags / no provider. All three must
+        // now come from the draft, or a provider could not publish a
+        // mesh-locked entry at all.
+        assert_eq!(entry.visibility, Visibility::MeshLocked);
+        assert_eq!(entry.provider.as_deref(), Some("vault-alpha"));
+        assert_eq!(entry.tags, vec!["daily".to_string()]);
+        assert_eq!(entry.vector_clock, 1);
+
+        // A second push of the same logical key advances the clock rather
+        // than creating a rival entry.
+        let again = push_entry(
+            &node,
+            EntryDraft {
+                scope: "vault/alpha/journal".into(),
+                key: "2026-07-28.md".into(),
+                text: "# today, revised".into(),
+                visibility: Visibility::MeshLocked,
+                tags: vec![],
+                provider: Some("vault-alpha".into()),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(again.vector_clock, 2);
+        assert_eq!(again.id, entry.id, "same logical key keeps its identity");
+        assert_ne!(again.content_hash, entry.content_hash);
+
+        node.shutdown().await.unwrap();
     }
 
     /// Minimal scratch directory helper; the crate has no tempfile dependency.
