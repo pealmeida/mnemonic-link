@@ -412,4 +412,29 @@ mod tests {
         assert_eq!(tombstone.visibility, Visibility::Private);
         assert_eq!(tombstone.vector_clock, 2);
     }
+
+    #[test]
+    fn merge_is_order_independent_commutative_and_idempotent() {
+        let variants = [entry("s", "k", 1), entry("s", "k", 5), entry("s", "k", 3)];
+        let orderings = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        for order in orderings {
+            let c = catalog();
+            for index in order {
+                c.upsert(&variants[index]).unwrap();
+                c.upsert(&variants[index]).unwrap();
+            }
+            assert_eq!(
+                c.get("s", "k").unwrap().unwrap().vector_clock,
+                5,
+                "order {order:?} did not converge on the winner"
+            );
+        }
+    }
 }

@@ -78,3 +78,45 @@ async fn a_private_entry_never_reaches_the_peer() -> Result<()> {
     b.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconnecting_sync_sends_only_new_entries() -> Result<()> {
+    let (root, _cleanup) = common::temp_root();
+    let a = LinkNode::start(Config::at(root.join("a"))).await?;
+    let b = LinkNode::start(Config::at(root.join("b"))).await?;
+    common::pair_both_ways(&a, &b).await?;
+    common::wait_for_peer(&a, &b.identity.node_id_string()).await?;
+
+    a.catalog
+        .upsert(&common::safe_entry("mace/a", "first", 1, &a))?;
+
+    let b_id = b.identity.node_id_string();
+    let initiator = async {
+        link_core::sync::initiate(&a, &b_id).await?;
+        for (key, clock) in [("second", 2), ("third", 3), ("fourth", 4)] {
+            a.catalog
+                .upsert(&common::safe_entry("mace/a", key, clock, &a))?;
+        }
+        link_core::sync::initiate(&a, &b_id).await
+    };
+    let responder = async {
+        let mut inbound = b.mesh.inbound_sync().expect("sync receiver not yet taken");
+        let first = inbound.recv().await.expect("first sync request");
+        link_core::sync::respond(&b, first.stream).await?;
+        let second = inbound.recv().await.expect("second sync request");
+        link_core::sync::respond(&b, second.stream).await
+    };
+    let (stats, responded) = tokio::join!(initiator, responder);
+    assert_eq!(
+        stats?.sent, 3,
+        "only post-reconnect entries should transfer"
+    );
+    responded?;
+    for key in ["first", "second", "third", "fourth"] {
+        assert!(b.catalog.get("mace/a", key)?.is_some(), "B missing {key}");
+    }
+
+    a.shutdown().await?;
+    b.shutdown().await?;
+    Ok(())
+}
