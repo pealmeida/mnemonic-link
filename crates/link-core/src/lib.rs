@@ -10,6 +10,7 @@
 //! iroh version churn contained in a single module.
 
 pub mod discovery;
+pub mod catalog;
 pub mod identity;
 pub mod iroh_adapter;
 pub mod pairing;
@@ -63,6 +64,10 @@ impl Config {
 
     pub fn trust_path(&self) -> PathBuf {
         self.data_dir.join("trusted_peers.json")
+    }
+
+    pub fn catalog_path(&self) -> PathBuf {
+        self.data_dir.join("catalog.db")
     }
 }
 

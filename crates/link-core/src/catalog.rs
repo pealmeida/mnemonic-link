@@ -1,0 +1,247 @@
+//! The local MDCE catalog, SQLite-backed from its first commit (ADR-7).
+//!
+//! M1 uses this as a purely local index. M2 attaches the sync protocol to the
+//! same table, which is exactly why this is not a JSON stopgap: tombstones and
+//! TTLs would make late persistence a migration project.
+
+use std::path::Path;
+use std::sync::Mutex;
+
+use anyhow::{ensure, Context, Result};
+use link_types::MdceEntry;
+use rusqlite::{params, Connection, OptionalExtension};
+
+pub struct Catalog {
+    conn: Mutex<Connection>,
+}
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS entries (
+    scope            TEXT NOT NULL,
+    key              TEXT NOT NULL,
+    id               TEXT NOT NULL,
+    content_hash     TEXT NOT NULL,
+    content_size     INTEGER NOT NULL,
+    origin_device_id TEXT NOT NULL,
+    vector_clock     INTEGER NOT NULL,
+    modified_at      INTEGER NOT NULL,
+    ttl_seconds      INTEGER,
+    tags             TEXT NOT NULL,
+    visibility       TEXT NOT NULL,
+    provider         TEXT,
+    derived_from     TEXT,
+    deleted          INTEGER NOT NULL,
+    PRIMARY KEY (scope, key)
+);
+CREATE INDEX IF NOT EXISTS entries_scope ON entries (scope);
+CREATE INDEX IF NOT EXISTS entries_hash  ON entries (content_hash);
+";
+
+impl Catalog {
+    pub fn open(path: &Path) -> Result<Self> {
+        let conn = if path == Path::new(":memory:") {
+            Connection::open_in_memory()?
+        } else {
+            if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)?;
+            }
+            Connection::open(path).with_context(|| format!("opening {}", path.display()))?
+        };
+        conn.execute_batch(SCHEMA)
+            .context("creating catalog schema")?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    /// Insert, or replace only if `entry` wins LWW resolution against what is
+    /// stored. The single resolution point required by ADR-6.
+    pub fn upsert(&self, entry: &MdceEntry) -> Result<()> {
+        if let Some(existing) = self.get(&entry.scope, &entry.key)? {
+            if !entry.wins_over(&existing) {
+                return Ok(());
+            }
+        }
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO entries
+             (scope, key, id, content_hash, content_size, origin_device_id,
+              vector_clock, modified_at, ttl_seconds, tags, visibility,
+              provider, derived_from, deleted)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+            params![
+                entry.scope,
+                entry.key,
+                entry.id,
+                entry.content_hash,
+                u64_to_i64(entry.content_size, "content_size")?,
+                entry.origin_device_id,
+                u64_to_i64(entry.vector_clock, "vector_clock")?,
+                u64_to_i64(entry.modified_at, "modified_at")?,
+                entry
+                    .ttl_seconds
+                    .map(|ttl| u64_to_i64(ttl, "ttl_seconds"))
+                    .transpose()?,
+                serde_json::to_string(&entry.tags)?,
+                serde_json::to_string(&entry.visibility)?,
+                entry.provider,
+                entry.derived_from,
+                entry.deleted as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get(&self, scope: &str, key: &str) -> Result<Option<MdceEntry>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT * FROM entries WHERE scope = ?1 AND key = ?2")?;
+        let found = stmt
+            .query_row(params![scope, key], |row| Ok(row_to_entry(row)))
+            .optional()?;
+        found.transpose()
+    }
+
+    /// Trailing-wildcard scope query, matching `CollectionPolicy::matches`:
+    /// `vault/health/*` returns `vault/health` and everything beneath it.
+    pub fn query(&self, scope_pattern: &str) -> Result<Vec<MdceEntry>> {
+        let conn = self.conn.lock().unwrap();
+        let (sql, bind) = match scope_pattern.strip_suffix("/*") {
+            Some(prefix) => (
+                "SELECT * FROM entries WHERE scope = ?1 OR scope LIKE ?1 || '/%'",
+                prefix.to_string(),
+            ),
+            None => (
+                "SELECT * FROM entries WHERE scope = ?1",
+                scope_pattern.to_string(),
+            ),
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map(params![bind], |row| Ok(row_to_entry(row)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row??);
+        }
+        Ok(out)
+    }
+}
+
+/// Decode one row. Column names must mirror `SCHEMA`.
+fn row_to_entry(row: &rusqlite::Row<'_>) -> Result<MdceEntry> {
+    let tags: String = row.get("tags")?;
+    let visibility: String = row.get("visibility")?;
+    Ok(MdceEntry {
+        scope: row.get("scope")?,
+        key: row.get("key")?,
+        id: row.get("id")?,
+        content_hash: row.get("content_hash")?,
+        content_size: i64_to_u64(row.get("content_size")?, "content_size")?,
+        origin_device_id: row.get("origin_device_id")?,
+        vector_clock: i64_to_u64(row.get("vector_clock")?, "vector_clock")?,
+        modified_at: i64_to_u64(row.get("modified_at")?, "modified_at")?,
+        ttl_seconds: row
+            .get::<_, Option<i64>>("ttl_seconds")?
+            .map(|ttl| i64_to_u64(ttl, "ttl_seconds"))
+            .transpose()?,
+        tags: serde_json::from_str(&tags).context("decoding tags")?,
+        visibility: serde_json::from_str(&visibility).context("decoding visibility")?,
+        provider: row.get("provider")?,
+        derived_from: row.get("derived_from")?,
+        deleted: row.get::<_, i64>("deleted")? != 0,
+    })
+}
+
+fn u64_to_i64(value: u64, field: &str) -> Result<i64> {
+    ensure!(value <= i64::MAX as u64, "{field} exceeds SQLite INTEGER range");
+    Ok(value as i64)
+}
+
+fn i64_to_u64(value: i64, field: &str) -> Result<u64> {
+    ensure!(value >= 0, "{field} is negative in catalog database");
+    Ok(value as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use link_types::Visibility;
+
+    fn entry(scope: &str, key: &str, clock: u64) -> MdceEntry {
+        MdceEntry {
+            id: uuid::Uuid::new_v4().to_string(),
+            scope: scope.into(),
+            key: key.into(),
+            content_hash: "b3_00".into(),
+            content_size: 4,
+            origin_device_id: "origin".into(),
+            vector_clock: clock,
+            modified_at: 1_753_600_000,
+            ttl_seconds: None,
+            tags: vec![],
+            visibility: Visibility::Safe,
+            provider: None,
+            derived_from: None,
+            deleted: false,
+        }
+    }
+
+    fn catalog() -> Catalog {
+        Catalog::open(std::path::Path::new(":memory:")).unwrap()
+    }
+
+    #[test]
+    fn upsert_then_get_roundtrips() {
+        let c = catalog();
+        let e = entry("mace/agent/x", "handoff.md", 1);
+        c.upsert(&e).unwrap();
+        assert_eq!(c.get("mace/agent/x", "handoff.md").unwrap().unwrap(), e);
+    }
+
+    #[test]
+    fn a_losing_entry_does_not_overwrite_the_winner() {
+        let c = catalog();
+        c.upsert(&entry("mace/a", "k", 5)).unwrap();
+        c.upsert(&entry("mace/a", "k", 2)).unwrap();
+        assert_eq!(c.get("mace/a", "k").unwrap().unwrap().vector_clock, 5);
+    }
+
+    #[test]
+    fn a_winning_entry_replaces_the_stored_one() {
+        let c = catalog();
+        c.upsert(&entry("mace/a", "k", 2)).unwrap();
+        c.upsert(&entry("mace/a", "k", 9)).unwrap();
+        assert_eq!(c.get("mace/a", "k").unwrap().unwrap().vector_clock, 9);
+    }
+
+    #[test]
+    fn query_matches_trailing_wildcard_scopes() {
+        let c = catalog();
+        c.upsert(&entry("vault/health/exams", "a", 1)).unwrap();
+        c.upsert(&entry("vault/health", "b", 1)).unwrap();
+        c.upsert(&entry("vault/finance/q3", "c", 1)).unwrap();
+        let mut found: Vec<String> = c
+            .query("vault/health/*")
+            .unwrap()
+            .into_iter()
+            .map(|e| e.key)
+            .collect();
+        found.sort();
+        assert_eq!(found, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn survives_reopen() {
+        let dir = std::env::temp_dir().join(format!("mnelink-cat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("catalog.db");
+        Catalog::open(&path)
+            .unwrap()
+            .upsert(&entry("user/x", "k", 1))
+            .unwrap();
+        assert!(Catalog::open(&path)
+            .unwrap()
+            .get("user/x", "k")
+            .unwrap()
+            .is_some());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
