@@ -380,6 +380,20 @@ mod tests {
     }
 
     #[test]
+    fn an_always_private_entry_never_produces_a_retraction() {
+        let c = catalog();
+        let mut private = entry("vault/finance", "taxes.pdf", 1);
+        private.visibility = Visibility::Private;
+        c.upsert(&private).unwrap();
+
+        assert!(c.retractions_since(&Summary::new()).unwrap().is_empty());
+        assert!(c
+            .retractions_since(&HashMap::from([("origin".to_string(), 99)]))
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
     fn query_matches_trailing_wildcard_scopes() {
         let c = catalog();
         c.upsert(&entry("vault/health/exams", "a", 1)).unwrap();

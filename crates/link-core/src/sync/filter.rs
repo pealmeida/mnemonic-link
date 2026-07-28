@@ -21,9 +21,10 @@ impl SyncableRecord for MdceEntry {
 
 impl SyncableRecord for Retraction {
     fn may_sync(&self) -> bool {
-        // Catalog::retractions_since only selects identities the peer's
-        // summary proves it already saw while public. A retraction has none
-        // of the new private entry's payload or metadata.
+        // This is unconditionally true because Catalog::retractions_since
+        // enforces the safety property upstream: it selects only identities
+        // the peer's summary proves it already saw while public. A retraction
+        // has none of the new private entry's payload or metadata.
         true
     }
 }
