@@ -1,11 +1,21 @@
 use anyhow::Result;
 use link_core::transport::MeshTransport;
 use link_core::{Config, LinkNode};
+use std::sync::OnceLock;
 
 mod common;
 
+// Every test starts two endpoints advertising the same mDNS service. Run this
+// integration module serially so independent fixtures cannot pair with each
+// other or contend for temporary SQLite state.
+fn sync_test_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_nodes_converge_on_one_catalog() -> Result<()> {
+    let _guard = sync_test_lock().lock().await;
     let (root, _cleanup) = common::temp_root();
     let a = LinkNode::start(Config::at(root.join("a"))).await?;
     let b = LinkNode::start(Config::at(root.join("b"))).await?;
@@ -42,6 +52,7 @@ async fn two_nodes_converge_on_one_catalog() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_private_entry_never_reaches_the_peer() -> Result<()> {
+    let _guard = sync_test_lock().lock().await;
     let (root, _cleanup) = common::temp_root();
     let a = LinkNode::start(Config::at(root.join("a"))).await?;
     let b = LinkNode::start(Config::at(root.join("b"))).await?;
@@ -81,6 +92,7 @@ async fn a_private_entry_never_reaches_the_peer() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reconnecting_sync_sends_only_new_entries() -> Result<()> {
+    let _guard = sync_test_lock().lock().await;
     let (root, _cleanup) = common::temp_root();
     let a = LinkNode::start(Config::at(root.join("a"))).await?;
     let b = LinkNode::start(Config::at(root.join("b"))).await?;
@@ -123,6 +135,7 @@ async fn reconnecting_sync_sends_only_new_entries() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn changing_an_entry_to_private_retracts_remote_metadata() -> Result<()> {
+    let _guard = sync_test_lock().lock().await;
     let (root, _cleanup) = common::temp_root();
     let a = LinkNode::start(Config::at(root.join("a"))).await?;
     let b = LinkNode::start(Config::at(root.join("b"))).await?;
@@ -162,6 +175,7 @@ async fn changing_an_entry_to_private_retracts_remote_metadata() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn changing_a_private_entry_to_safe_announces_it_as_new() -> Result<()> {
+    let _guard = sync_test_lock().lock().await;
     let (root, _cleanup) = common::temp_root();
     let a = LinkNode::start(Config::at(root.join("a"))).await?;
     let b = LinkNode::start(Config::at(root.join("b"))).await?;
