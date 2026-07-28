@@ -20,6 +20,7 @@ use crate::views::{to_view, MdceEntryView};
 pub struct ApiState {
     pub node: Arc<LinkNode>,
     pub tailnet: Arc<TailnetBridge>,
+    pub providers: link_core::provider::ProviderRegistry,
     pub events: Events,
     settings: Arc<Mutex<Settings>>,
     api_url: String,
@@ -27,9 +28,15 @@ pub struct ApiState {
 }
 
 impl ApiState {
-    pub fn new(node: Arc<LinkNode>, api_port: u16, alias: String) -> Self {
+    pub fn new(
+        node: Arc<LinkNode>,
+        providers: link_core::provider::ProviderRegistry,
+        api_port: u16,
+        alias: String,
+    ) -> Self {
         Self {
             tailnet: node.tailnet.clone(),
+            providers,
             node,
             events: Events::new(),
             settings: Arc::new(Mutex::new(Settings::default())),
@@ -65,6 +72,10 @@ struct PushRequest {
     scope: String,
     key: String,
     text: String,
+    /// Only meaningful on a provider push, and always clamped to the
+    /// collection ceiling. Absent means "use the ceiling".
+    #[serde(default)]
+    visibility: Option<link_types::Visibility>,
 }
 
 #[derive(Deserialize)]
@@ -147,9 +158,11 @@ pub fn ui_routes() -> Vec<&'static str> {
     UI_COMMANDS.to_vec()
 }
 
-/// Namespaces a plain local agent may write without a provider token.
-/// `vault/` is deliberately excluded: it belongs to a registered provider,
-/// and provider registration does not exist until M3.
+/// Namespaces a plain local agent may write **without** a provider token.
+///
+/// `vault/` is deliberately excluded: those scopes belong to a registered
+/// provider and require its token. Without that exclusion any local script
+/// could forge vault entries, which is the whole point of the token.
 fn scope_is_pushable(scope: &str) -> bool {
     (scope.starts_with(link_types::scopes::MACE) || scope.starts_with(link_types::scopes::USER))
         && !scope.contains("..")
@@ -162,6 +175,7 @@ pub fn router(state: ApiState) -> axum::Router {
     axum::Router::new()
         .route("/", axum::routing::get(serve_ui))
         .route("/v1/context/push", post(push_context))
+        .route("/v1/providers/register", post(register_provider))
         .route("/v1/events", axum::routing::get(next_event))
         .route("/v1/ui/get_identity", get(get_identity))
         .route("/v1/ui/list_peers", get(list_peers))
@@ -192,10 +206,37 @@ pub async fn serve(state: ApiState, api_port: u16) -> Result<()> {
     Ok(())
 }
 
-async fn push_context(State(state): State<ApiState>, Json(req): Json<PushRequest>) -> Response {
-    if !scope_is_pushable(&req.scope) {
+async fn push_context(
+    State(state): State<ApiState>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<PushRequest>,
+) -> Response {
+    if req.scope.contains("..") {
         return StatusCode::FORBIDDEN.into_response();
     }
+
+    let token = headers
+        .get("x-provider-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+
+    let (visibility, provider) = match state.providers.authorize(token, &req.scope) {
+        // A provider push. Its request is clamped to the collection ceiling,
+        // so a buggy provider build cannot leak a private collection. This is
+        // the ADR-4(c) guarantee, and it is enforced here rather than trusted
+        // to the provider.
+        Some(policy) => (
+            policy.clamp(req.visibility.unwrap_or(policy.default_visibility)),
+            state.providers.provider_id(token),
+        ),
+        // No usable token: fall back to the localhost agent boundary.
+        None => {
+            if !scope_is_pushable(&req.scope) {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            (link_types::Visibility::Safe, None)
+        }
+    };
 
     match link_core::provider::push_entry(
         &state.node,
@@ -203,9 +244,9 @@ async fn push_context(State(state): State<ApiState>, Json(req): Json<PushRequest
             scope: req.scope,
             key: req.key,
             text: req.text,
-            visibility: link_types::Visibility::Safe,
+            visibility,
             tags: vec![],
-            provider: None,
+            provider,
         },
     )
     .await
@@ -283,9 +324,48 @@ async fn list_peers(State(state): State<ApiState>) -> Json<Vec<PeerView>> {
     )
 }
 
-async fn list_providers() -> Json<Vec<serde_json::Value>> {
-    // Provider registration lands in M3-full; never fabricate a provider.
-    Json(Vec::new())
+async fn list_providers(
+    State(state): State<ApiState>,
+) -> Json<Vec<link_types::ProviderManifest>> {
+    Json(state.providers.manifests())
+}
+
+/// Register or re-register a provider, returning its token.
+///
+/// A manifest may only claim scopes inside its own namespace, so
+/// registration cannot be used to reach another provider's collections.
+async fn register_provider(
+    State(state): State<ApiState>,
+    Json(manifest): Json<link_types::ProviderManifest>,
+) -> Response {
+    let id = manifest.provider_id.trim();
+    if id.is_empty() || id.contains('/') || id.contains("..") {
+        return (
+            StatusCode::BAD_REQUEST,
+            "provider_id must be non-empty and contain no path separators",
+        )
+            .into_response();
+    }
+    let prefix = format!("vault/{}", id.strip_prefix("vault-").unwrap_or(id));
+    if !manifest
+        .collections
+        .iter()
+        .all(|c| c.scope.starts_with(&prefix) && !c.scope.contains(".."))
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            format!("every collection scope must start with {prefix}"),
+        )
+            .into_response();
+    }
+    match state.providers.register(manifest) {
+        Ok(token) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "provider_token": token })),
+        )
+            .into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
 }
 
 async fn query_catalog(
@@ -520,6 +600,23 @@ mod tests {
                 "UI_CONTRACT.md lists `{command}` but no route serves it"
             );
         }
+    }
+
+    #[test]
+    fn vault_scopes_are_not_pushable_without_a_token() {
+        // The tokenless path is the localhost trust boundary for agents. It
+        // must never admit a provider namespace, or a rogue local script
+        // could forge vault entries — which is the whole point of the token.
+        assert!(!scope_is_pushable("vault/personal/notes"));
+        assert!(!scope_is_pushable("vault/anything"));
+        assert!(scope_is_pushable("mace/agent/hermes"));
+        assert!(scope_is_pushable("user/manual-drop"));
+    }
+
+    #[test]
+    fn traversal_is_refused_on_every_path() {
+        assert!(!scope_is_pushable("mace/../vault/personal"));
+        assert!(!scope_is_pushable("user/../../etc"));
     }
 
     #[test]

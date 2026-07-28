@@ -118,7 +118,14 @@ async fn main() -> Result<()> {
         "daemon up — pair this device using the id above"
     );
 
-    let api_state = api::ApiState::new(node.clone(), args.api_port, args.alias.clone());
+    let providers =
+        link_core::provider::ProviderRegistry::load_or_default(&node.config.providers_path())?;
+    let api_state = api::ApiState::new(
+        node.clone(),
+        providers,
+        args.api_port,
+        args.alias.clone(),
+    );
     let ui_events = api_state.events.clone();
     let mut api_task = tokio::spawn(api::serve(api_state, args.api_port));
     let sync_node = node.clone();

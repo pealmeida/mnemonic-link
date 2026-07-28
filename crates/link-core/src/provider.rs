@@ -115,6 +115,23 @@ impl ProviderRegistry {
         None
     }
 
+    /// Which provider owns this token, if any. Used to attribute entries.
+    pub fn provider_id(&self, token: &str) -> Option<String> {
+        if token.is_empty() {
+            return None;
+        }
+        let candidate = hash_token(token);
+        let guard = self.inner.read().expect("poisoned");
+        guard
+            .providers
+            .values()
+            .find(|r| {
+                let matches: bool = r.token_hash.as_bytes().ct_eq(candidate.as_bytes()).into();
+                matches
+            })
+            .map(|r| r.manifest.provider_id.clone())
+    }
+
     /// Registered manifests, for `list_providers`. Never exposes tokens.
     pub fn manifests(&self) -> Vec<ProviderManifest> {
         let guard = self.inner.read().expect("poisoned");
