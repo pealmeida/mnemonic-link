@@ -70,11 +70,28 @@ async fn accept_offer(
     mut offer: crate::transport::InboundOffer,
     dest_dir: &Path,
 ) -> Result<PathBuf> {
-    let Some(bytes) = offer.stream.recv().await? else {
-        let _ = offer.stream.finish().await;
-        bail!("transfer offer stream closed before an offer arrived");
+    let bytes = match offer.stream.recv().await {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            let _ = offer.stream.close().await;
+            bail!("transfer offer stream closed before an offer arrived");
+        }
+        Err(err) => {
+            let _ = offer.stream.close().await;
+            return Err(err);
+        }
     };
-    let offered: Offer = serde_json::from_slice(trim_newline(&bytes)).context("decoding offer")?;
+    let offered: Offer =
+        match serde_json::from_slice(trim_newline(&bytes)).context("decoding offer") {
+            Ok(offered) => offered,
+            Err(err) => {
+                let _ = offer.stream.close().await;
+                return Err(err);
+            }
+        };
+    // The sender wrote the final message and is waiting for this close before
+    // dropping its connection. The blob transfer uses a separate connection.
+    offer.stream.close().await?;
     validate_offer_name(&offered.name)?;
 
     node.mesh
@@ -85,7 +102,6 @@ async fn accept_offer(
         .with_context(|| format!("creating destination directory {}", dest_dir.display()))?;
     let dest = dest_dir.join(&offered.name);
     node.blobs.export(&offered.hash, &dest).await?;
-    offer.stream.finish().await?;
     Ok(dest)
 }
 
