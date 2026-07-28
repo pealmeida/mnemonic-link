@@ -150,9 +150,12 @@ async fn main() -> Result<()> {
         let mut sync = link_vault::VaultSync::new(config, token);
         let node = node.clone();
         let status = vault_status.clone();
+        // The connector authorizes every push against this registry, so it
+        // holds exactly a provider's rights and no more.
+        let registry = providers.clone();
         vault_tasks.push(tokio::spawn(async move {
             loop {
-                match sync.sync_once(&node).await {
+                match sync.sync_once(&node, &registry).await {
                     Ok(report) => {
                         let mut guard = status.write().await;
                         guard.retain(|(n, _)| n != &name);

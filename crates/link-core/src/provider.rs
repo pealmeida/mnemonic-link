@@ -115,6 +115,29 @@ impl ProviderRegistry {
         None
     }
 
+    /// Authorize a push and clamp its visibility in one step.
+    ///
+    /// This is the **only** way to obtain an `Authorized` for a provider
+    /// scope, and `push_entry` accepts nothing else — so a visibility that
+    /// has not passed through `CollectionPolicy::clamp` cannot reach the
+    /// catalog. That makes ADR-4(c) structural rather than a rule every
+    /// caller has to remember.
+    ///
+    /// `None` means refused: unknown token, wrong provider, or a scope this
+    /// provider does not own.
+    pub fn authorize_push(
+        &self,
+        token: &str,
+        scope: &str,
+        requested: Option<Visibility>,
+    ) -> Option<Authorized> {
+        let policy = self.authorize(token, scope)?;
+        Some(Authorized {
+            visibility: policy.clamp(requested.unwrap_or(policy.default_visibility)),
+            provider: self.provider_id(token),
+        })
+    }
+
     /// Which provider owns this token, if any. Used to attribute entries.
     pub fn provider_id(&self, token: &str) -> Option<String> {
         if token.is_empty() {
@@ -166,27 +189,62 @@ fn new_token() -> String {
 // Authorized entry push
 // ---------------------------------------------------------------------------
 
-/// Everything needed to write one catalog entry.
+/// Proof that a visibility has been clamped to a collection ceiling.
 ///
-/// The daemon's tokenless agent path fills this with `Safe` and no provider;
-/// a provider fills it with its already-clamped visibility and its own id.
+/// Deliberately unconstructable from outside except through
+/// [`ProviderRegistry::authorize_push`] or [`Authorized::local_agent`]. The
+/// fields are private, so no caller can assemble one with a visibility of
+/// its own choosing — which is what makes "a buggy provider build cannot
+/// leak a private collection" a property of the type system rather than of
+/// everyone remembering to clamp.
+#[derive(Debug, Clone)]
+pub struct Authorized {
+    visibility: Visibility,
+    provider: Option<String>,
+}
+
+impl Authorized {
+    /// The tokenless localhost boundary: a plain local agent writing `mace/`
+    /// or `user/` scopes. Always `Safe`, never attributed to a provider.
+    ///
+    /// Callers must still check the scope is in that namespace —
+    /// `scope_is_pushable` in the daemon — since this carries no scope.
+    pub fn local_agent() -> Self {
+        Self {
+            visibility: Visibility::Safe,
+            provider: None,
+        }
+    }
+
+    pub fn visibility(&self) -> Visibility {
+        self.visibility
+    }
+
+    pub fn provider(&self) -> Option<&str> {
+        self.provider.as_deref()
+    }
+}
+
+/// The content of one catalog entry. Carries no visibility: that comes from
+/// the [`Authorized`] passed alongside it, so it cannot be spoofed here.
 #[derive(Debug, Clone)]
 pub struct EntryDraft {
     pub scope: String,
     pub key: String,
     pub text: String,
-    pub visibility: Visibility,
     pub tags: Vec<String>,
-    pub provider: Option<String>,
 }
 
 /// Store the payload as a blob and upsert its catalog entry.
 ///
-/// Authorization happens *before* this: the HTTP handler checks the token
-/// header, the connector holds its own. This function trusts the visibility
-/// it is handed, which is exactly why every caller must reach it through a
-/// path that has already clamped that visibility to a collection ceiling.
-pub async fn push_entry(node: &crate::LinkNode, draft: EntryDraft) -> Result<MdceEntry> {
+/// Requires an [`Authorized`], which only the registry can mint. There is
+/// therefore no path to the catalog that skips the ceiling clamp — not for
+/// the HTTP handler, and not for a connector running in this process.
+pub async fn push_entry(
+    node: &crate::LinkNode,
+    draft: EntryDraft,
+    auth: &Authorized,
+) -> Result<MdceEntry> {
     let previous = node.catalog.get(&draft.scope, &draft.key)?;
     let vector_clock = previous
         .as_ref()
@@ -215,8 +273,8 @@ pub async fn push_entry(node: &crate::LinkNode, draft: EntryDraft) -> Result<Mdc
         modified_at,
         ttl_seconds: None,
         tags: draft.tags,
-        visibility: draft.visibility,
-        provider: draft.provider,
+        visibility: auth.visibility(),
+        provider: auth.provider().map(str::to_string),
         derived_from: None,
         deleted: false,
     };
@@ -312,6 +370,49 @@ mod tests {
         assert!(reg.authorize("", "vault/alpha/notes/work").is_none());
     }
 
+    /// ADR-4(c): the ceiling is enforced by MneLINK, not trusted to the
+    /// provider. A provider asking for more than its collection allows must
+    /// be clamped down, however it asks.
+    #[test]
+    fn authorize_push_clamps_a_request_above_the_ceiling() {
+        let (reg, _g) = registry();
+        let token = reg.register(manifest("alpha")).unwrap();
+
+        // journal/* is declared Private. Asking for Safe must not get it.
+        let auth = reg
+            .authorize_push(&token, "vault/alpha/journal/2026", Some(Visibility::Safe))
+            .expect("owner is authorized");
+        assert_eq!(
+            auth.visibility(),
+            Visibility::Private,
+            "a provider must not be able to raise its own ceiling"
+        );
+
+        // notes/* is Safe, so a Safe request is honoured there.
+        let auth = reg
+            .authorize_push(&token, "vault/alpha/notes/work", Some(Visibility::Safe))
+            .unwrap();
+        assert_eq!(auth.visibility(), Visibility::Safe);
+
+        // And a request *below* the ceiling is always honoured.
+        let auth = reg
+            .authorize_push(&token, "vault/alpha/notes/work", Some(Visibility::MeshLocked))
+            .unwrap();
+        assert_eq!(auth.visibility(), Visibility::MeshLocked);
+    }
+
+    #[test]
+    fn authorize_push_refuses_what_authorize_refuses() {
+        let (reg, _g) = registry();
+        let token = reg.register(manifest("alpha")).unwrap();
+        assert!(reg
+            .authorize_push(&token, "vault/beta/notes/x", Some(Visibility::Safe))
+            .is_none());
+        assert!(reg
+            .authorize_push("bogus", "vault/alpha/notes/x", Some(Visibility::Safe))
+            .is_none());
+    }
+
     #[test]
     fn the_most_specific_collection_wins() {
         let (reg, _g) = registry();
@@ -368,16 +469,21 @@ mod tests {
             .await
             .unwrap();
 
+        let reg = ProviderRegistry::load_or_default(&guard.path().join("providers.json")).unwrap();
+        let token = reg.register(manifest("alpha")).unwrap();
+        let auth = reg
+            .authorize_push(&token, "vault/alpha/journal", Some(Visibility::MeshLocked))
+            .expect("owner is authorized");
+
         let entry = push_entry(
             &node,
             EntryDraft {
                 scope: "vault/alpha/journal".into(),
                 key: "2026-07-28.md".into(),
                 text: "# today".into(),
-                visibility: Visibility::MeshLocked,
                 tags: vec!["daily".into()],
-                provider: Some("vault-alpha".into()),
             },
+            &auth,
         )
         .await
         .unwrap();
@@ -385,8 +491,10 @@ mod tests {
         // The old push hardcoded Safe / no tags / no provider. All three must
         // now come from the draft, or a provider could not publish a
         // mesh-locked entry at all.
-        assert_eq!(entry.visibility, Visibility::MeshLocked);
-        assert_eq!(entry.provider.as_deref(), Some("vault-alpha"));
+        // journal/* is declared Private in the manifest, so a request for
+        // MeshLocked is clamped down. The caller does not get to choose.
+        assert_eq!(entry.visibility, Visibility::Private);
+        assert_eq!(entry.provider.as_deref(), Some("alpha"));
         assert_eq!(entry.tags, vec!["daily".to_string()]);
         assert_eq!(entry.vector_clock, 1);
 
@@ -398,10 +506,9 @@ mod tests {
                 scope: "vault/alpha/journal".into(),
                 key: "2026-07-28.md".into(),
                 text: "# today, revised".into(),
-                visibility: Visibility::MeshLocked,
                 tags: vec![],
-                provider: Some("vault-alpha".into()),
             },
+            &auth,
         )
         .await
         .unwrap();

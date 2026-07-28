@@ -234,21 +234,20 @@ async fn push_context(
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
 
-    let (visibility, provider) = match state.providers.authorize(token, &req.scope) {
-        // A provider push. Its request is clamped to the collection ceiling,
-        // so a buggy provider build cannot leak a private collection. This is
-        // the ADR-4(c) guarantee, and it is enforced here rather than trusted
-        // to the provider.
-        Some(policy) => (
-            policy.clamp(req.visibility.unwrap_or(policy.default_visibility)),
-            state.providers.provider_id(token),
-        ),
+    // The registry clamps to the collection ceiling and mints the proof.
+    // There is no way to build an `Authorized` by hand, so a provider cannot
+    // choose its own visibility — the ADR-4(c) guarantee.
+    let auth = match state
+        .providers
+        .authorize_push(token, &req.scope, req.visibility)
+    {
+        Some(auth) => auth,
         // No usable token: fall back to the localhost agent boundary.
         None => {
             if !scope_is_pushable(&req.scope) {
                 return StatusCode::FORBIDDEN.into_response();
             }
-            (link_types::Visibility::Safe, None)
+            link_core::provider::Authorized::local_agent()
         }
     };
 
@@ -258,10 +257,9 @@ async fn push_context(
             scope: req.scope,
             key: req.key,
             text: req.text,
-            visibility,
             tags: vec![],
-            provider,
         },
+        &auth,
     )
     .await
     {

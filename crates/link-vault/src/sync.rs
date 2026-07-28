@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Result;
-use link_core::provider::{push_entry, EntryDraft};
+use link_core::provider::{push_entry, EntryDraft, ProviderRegistry};
 use link_core::LinkNode;
 use link_types::Visibility;
 
@@ -38,9 +38,8 @@ pub struct SyncReport {
 /// Change-detection state for one vault.
 pub struct VaultSync {
     config: VaultConfig,
-    /// Held for the HTTP path a future out-of-process connector would use.
-    /// The in-process push is pre-authorized by construction.
-    #[allow(dead_code)]
+    /// This connector's provider token. Every push is authorized with it,
+    /// exactly as an out-of-process provider would.
     token: String,
     /// rel_path -> (mtime, size) as last published.
     seen: HashMap<PathBuf, (u64, u64)>,
@@ -68,7 +67,15 @@ impl VaultSync {
         self.config = config;
     }
 
-    pub async fn sync_once(&mut self, node: &LinkNode) -> Result<SyncReport> {
+    /// One pass. Takes the registry because the connector authorizes like
+    /// any other provider: it holds a token, and the ceiling is applied by
+    /// `link-core`, not here. A buggy connector build cannot raise its own
+    /// permissions.
+    pub async fn sync_once(
+        &mut self,
+        node: &LinkNode,
+        registry: &ProviderRegistry,
+    ) -> Result<SyncReport> {
         let notes = scan(&self.config.path)?;
         let mut report = SyncReport::default();
         let mut present: HashMap<PathBuf, (u64, u64)> = HashMap::new();
@@ -129,16 +136,26 @@ impl VaultSync {
                 continue;
             }
 
+            let scope = self.config.scope_for(&note.rel_dir);
+            // The registry has the last word on visibility. Our own `resolve`
+            // above only decided whether to read the file at all.
+            let Some(auth) = registry.authorize_push(&self.token, &scope, Some(visibility)) else {
+                tracing::warn!(
+                    %scope,
+                    "vault is not authorized for its own scope; re-registering may be needed"
+                );
+                report.skipped += 1;
+                continue;
+            };
             push_entry(
                 node,
                 EntryDraft {
-                    scope: self.config.scope_for(&note.rel_dir),
+                    scope,
                     key: note.file_name.clone(),
                     text,
-                    visibility,
                     tags: fm.tags,
-                    provider: Some(self.config.provider_id()),
                 },
+                &auth,
             )
             .await?;
             self.seen
@@ -227,6 +244,15 @@ mod tests {
         }
     }
 
+    /// Register a vault exactly as the daemon does, returning the registry
+    /// and a sync primed with the issued token.
+    fn setup(f: &Fixture, cfg: VaultConfig) -> (ProviderRegistry, VaultSync) {
+        let registry =
+            ProviderRegistry::load_or_default(&f.root.join("providers.json")).unwrap();
+        let token = registry.register(cfg.manifest()).unwrap();
+        (registry, VaultSync::new(cfg, token))
+    }
+
     fn config(f: &Fixture) -> VaultConfig {
         VaultConfig {
             name: "personal".into(),
@@ -256,8 +282,8 @@ mod tests {
         let node = LinkNode::start(Config::at(f.root.join("node")))
             .await
             .unwrap();
-        let mut sync = VaultSync::new(config(&f), "token".into());
-        let report = sync.sync_once(&node).await.unwrap();
+        let (registry, mut sync) = setup(&f, config(&f));
+        let report = sync.sync_once(&node, &registry).await.unwrap();
 
         let entries = node.catalog.entries_since(&Default::default()).unwrap();
         let keys: Vec<&str> = entries.iter().map(|e| e.key.as_str()).collect();
@@ -284,8 +310,8 @@ mod tests {
         let node = LinkNode::start(Config::at(f.root.join("node")))
             .await
             .unwrap();
-        let mut sync = VaultSync::new(config(&f), "token".into());
-        sync.sync_once(&node).await.unwrap();
+        let (registry, mut sync) = setup(&f, config(&f));
+        sync.sync_once(&node, &registry).await.unwrap();
 
         let entries = node.catalog.entries_since(&Default::default()).unwrap();
         let locked = entries.iter().find(|e| e.key == "locked.md").unwrap();
@@ -312,8 +338,8 @@ mod tests {
         let node = LinkNode::start(Config::at(f.root.join("node")))
             .await
             .unwrap();
-        let mut sync = VaultSync::new(config(&f), "token".into());
-        sync.sync_once(&node).await.unwrap();
+        let (registry, mut sync) = setup(&f, config(&f));
+        sync.sync_once(&node, &registry).await.unwrap();
 
         let entries = node.catalog.entries_since(&Default::default()).unwrap();
         let e = entries.iter().find(|e| e.key == "link.md").unwrap();
@@ -331,10 +357,10 @@ mod tests {
         let node = LinkNode::start(Config::at(f.root.join("node")))
             .await
             .unwrap();
-        let mut sync = VaultSync::new(config(&f), "token".into());
-        assert_eq!(sync.sync_once(&node).await.unwrap().indexed, 1);
+        let (registry, mut sync) = setup(&f, config(&f));
+        assert_eq!(sync.sync_once(&node, &registry).await.unwrap().indexed, 1);
         assert_eq!(
-            sync.sync_once(&node).await.unwrap().indexed,
+            sync.sync_once(&node, &registry).await.unwrap().indexed,
             0,
             "an unchanged note must not churn the catalog every poll"
         );
@@ -358,8 +384,8 @@ mod tests {
         let node = LinkNode::start(Config::at(f.root.join("node")))
             .await
             .unwrap();
-        let mut sync = VaultSync::new(config(&f), "token".into());
-        sync.sync_once(&node).await.unwrap();
+        let (registry, mut sync) = setup(&f, config(&f));
+        sync.sync_once(&node, &registry).await.unwrap();
 
         let entries = node.catalog.entries_since(&Default::default()).unwrap();
         let before = entries.iter().find(|e| e.key == "oops.md").unwrap();
@@ -373,7 +399,7 @@ mod tests {
             "Work/oops.md",
             "---\nmnelink: private\n---\n# published by accident",
         );
-        sync.sync_once(&node).await.unwrap();
+        sync.sync_once(&node, &registry).await.unwrap();
 
         let entries = node.catalog.entries_since(&Default::default()).unwrap();
         let after = entries.iter().find(|e| e.key == "oops.md").unwrap();
@@ -396,8 +422,8 @@ mod tests {
         let node = LinkNode::start(Config::at(f.root.join("node")))
             .await
             .unwrap();
-        let mut sync = VaultSync::new(config(&f), "token".into());
-        sync.sync_once(&node).await.unwrap();
+        let (registry, mut sync) = setup(&f, config(&f));
+        sync.sync_once(&node, &registry).await.unwrap();
 
         let entries = node.catalog.entries_since(&Default::default()).unwrap();
         assert!(!entries.iter().find(|e| e.key == "published.md").unwrap().deleted);
@@ -406,7 +432,7 @@ mod tests {
         let mut stripped = config(&f);
         stripped.folders.retain(|p| p.prefix != "Work");
         sync.reconfigure(stripped);
-        sync.sync_once(&node).await.unwrap();
+        sync.sync_once(&node, &registry).await.unwrap();
 
         let entries = node.catalog.entries_since(&Default::default()).unwrap();
         let e = entries.iter().find(|e| e.key == "published.md").unwrap();
@@ -426,10 +452,10 @@ mod tests {
         let node = LinkNode::start(Config::at(f.root.join("node")))
             .await
             .unwrap();
-        let mut sync = VaultSync::new(config(&f), "token".into());
-        sync.sync_once(&node).await.unwrap();
+        let (registry, mut sync) = setup(&f, config(&f));
+        sync.sync_once(&node, &registry).await.unwrap();
         fs::remove_file(f.vault().join("Work/gone.md")).unwrap();
-        sync.sync_once(&node).await.unwrap();
+        sync.sync_once(&node, &registry).await.unwrap();
 
         let entries = node.catalog.entries_since(&Default::default()).unwrap();
         let e = entries.iter().find(|e| e.key == "gone.md").unwrap();
@@ -447,8 +473,8 @@ mod tests {
         let node = LinkNode::start(Config::at(f.root.join("node")))
             .await
             .unwrap();
-        let mut sync = VaultSync::new(cfg, "token".into());
-        assert!(sync.sync_once(&node).await.is_err());
+        let (registry, mut sync) = setup(&f, cfg);
+        assert!(sync.sync_once(&node, &registry).await.is_err());
 
         node.shutdown().await.unwrap();
     }
