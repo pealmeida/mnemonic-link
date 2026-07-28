@@ -21,7 +21,7 @@ iroh-mdns-address-lookup = "=0.4.0"
 iroh-blobs = "=0.103.0"
 
 # -- Async runtime & utilities --
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "fs", "signal"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "fs", "signal", "process"] }
 futures = "0.3"
 async-trait = "0.1"
 

@@ -16,6 +16,7 @@ pub mod identity;
 pub mod iroh_adapter;
 pub mod pairing;
 pub mod sync;
+pub mod tailnet;
 pub mod transfer;
 pub mod transport;
 pub mod trust;
