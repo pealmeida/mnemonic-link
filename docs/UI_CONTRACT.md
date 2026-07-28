@@ -2,29 +2,33 @@
 
 `link-ui/index.html` talks to `link-core` through exactly one seam: the
 `bridge` object near the bottom of the file. In mock mode it returns
-seeded data; in Tauri mode every method is one `invoke`. This file is the
-list of commands and events the Rust side must provide — implement these
-and the UI needs no changes.
+seeded data; in Tauri mode every method is one `invoke`; in daemon mode it
+uses the loopback HTTP routes below. This file is the list of commands and
+events the Rust side must provide — implement these and the UI needs no
+changes.
 
-Mode is auto-detected: `window.__TAURI__` present → Tauri mode.
+Mode is auto-detected: `window.__TAURI__` present → Tauri mode; otherwise the
+UI probes `GET http://127.0.0.1:9482/v1/ui/get_identity` with a one-second
+deadline → daemon mode; otherwise mock mode. The daemon serves this same HTML
+at `http://127.0.0.1:9482/`.
 
-## Commands (Tauri `invoke`)
+## Commands
 
-| Command | Args | Returns |
-|---|---|---|
-| `get_identity` | — | `{ node_id, fingerprint, alias, kind, data_dir, api, version }` |
-| `list_peers` | — | `[{ node_id, fingerprint, alias, kind, paired, online, rtt }]` |
-| `list_providers` | — | `[{ provider_id, name, online, collections: [{ scope, default_visibility, items }] }]` |
-| `query_catalog` | `{ scope }` | `[MdceEntryView]` |
-| `list_grants` | — | `[{ device, fingerprint, scope, mode, granted_at }]` |
-| `get_settings` | — | `{ sync_catalog, watch_folder, auto_accept_safe }` |
-| `set_setting` | `{ key, value }` | the stored value |
-| `pair_device` | `{ nodeId, alias }` | the paired peer |
-| `unpair_device` | `{ nodeId }` | — |
-| `revoke_grant` | `{ fingerprint, scope }` | — |
-| `send_payload` | `{ payload, targets: [node_id] }` | transfer id |
-| `push_context` | `{ scope, key, text }` | — |
-| `respond_consent` | `{ requestId, decision }` | — |
+| Command | Args | HTTP route | Returns |
+|---|---|---|---|
+| `get_identity` | — | `GET /v1/ui/get_identity` | `{ node_id, fingerprint, alias, kind, data_dir, api, version }` |
+| `list_peers` | — | `GET /v1/ui/list_peers` | `[{ node_id, fingerprint, alias, kind, paired, online, rtt }]` |
+| `list_providers` | — | `GET /v1/ui/list_providers` | `[]` until M3-full |
+| `query_catalog` | `{ scope }` | `GET /v1/ui/query_catalog?scope=` | `[MdceEntryView]` (`scope=*` is all entries) |
+| `list_grants` | — | `GET /v1/ui/list_grants` | `[]` until M3-full |
+| `get_settings` | — | `GET /v1/ui/get_settings` | `{ sync_catalog, watch_folder, auto_accept_safe }` |
+| `set_setting` | `{ key, value }` | `POST /v1/ui/set_setting` | the stored value |
+| `pair_device` | `{ nodeId, alias }` | `POST /v1/ui/pair_device` | the paired peer |
+| `unpair_device` | `{ nodeId }` | `POST /v1/ui/unpair_device` | — |
+| `revoke_grant` | `{ fingerprint, scope }` | `POST /v1/ui/revoke_grant` | `501` until M3-full |
+| `send_payload` | `{ payload, targets: [node_id] }` | `POST /v1/ui/send_payload` | `501`; browser-file upload is not in v0.1 |
+| `push_context` | `{ scope, key, text }` | `POST /v1/ui/push_context` | — |
+| `respond_consent` | `{ requestId, decision }` | `POST /v1/ui/respond_consent` | `501` until M3-full |
 
 `kind` is one of `laptop` / `desktop` / `phone` — presentation only, not a
 protocol concept. `decision` is `once` / `always` / `deny`.
@@ -62,6 +66,13 @@ link; it never derives or redacts anything (see `PROVIDER_API.md`).
 
 `link://consent` is the one event that can interrupt the user at any time,
 by design: it is the moment a locked item would otherwise move.
+
+Daemon mode exposes `GET /v1/events`, which long-polls for one JSON frame in
+the same shapes: `{"event":"link://peers"}` for a payload-less event, or
+`{"event":"link://transfer","payload":{...}}` for payload-bearing events.
+The locked v0.1 Axum dependency does not enable WebSockets, so the browser
+tries the WebSocket form first and visibly falls back to five-second polling.
+This keeps the UI current without adding a network dependency.
 
 ## Fingerprints
 
