@@ -58,3 +58,41 @@ first commit (M2).
 Every capability lands in `link-cli` before any UI. The Tauri shell is a
 consumer of the same `link-core` APIs with no privileged paths — which
 keeps the core honest and scriptable for agents.
+
+## ADR-9 — Accept the iroh-blobs teardown hang as a known upstream limit
+**Status:** accepted for v0.1, with a documented workaround path.
+
+Shutting a node down can intermittently hang. Process samples show
+`iroh-blob-store-*` threads blocked in
+`iroh_blobs::store::fs::RtWrapper::drop` → `block_in_place` → Tokio runtime
+drop. iroh-blobs 0.103.0 creates its own runtime for the filesystem actor
+and drops it from inside an async context; `Store::shutdown()` acknowledges
+the metadata actor but exposes no public await for that inner runtime.
+
+What we did: `LinkNode::shutdown` now shuts the mesh and blob protocol down
+first (releasing their store clone), then awaits `BlobStore::shutdown()`
+under a bounded timeout. Measured effect on the `m1_pairing` soak: from
+roughly 1 hang in 4 runs to 1 in 15. Draining and serialization variants
+were tried and discarded — they did not help, and left speculative code
+behind.
+
+Why we are not fixing it properly now:
+
+- The cause is upstream in a version pinned by ADR-5, and the build
+  environment is offline, so we cannot bump or patch the dependency.
+- It is **teardown-only**. Pairing, transfer, catalog writes and their
+  acceptance criteria are unaffected; nothing is lost or corrupted, because
+  the durable work completes before the hanging drop.
+- Blocking the whole product on an upstream drop-order bug is
+  disproportionate to its impact.
+
+Consequences and follow-ups:
+
+- Treat a rare hang in CI or a local soak of the two-node suites as this
+  issue until proven otherwise — check for `RtWrapper::drop` in a sample
+  before diagnosing it as a MneLINK bug.
+- When the pin moves (ADR-5), re-run the 15-run `m1_pairing` soak first;
+  this is the acceptance test for whether the upstream fix landed.
+- If it ever affects a user-facing path rather than just process exit, the
+  intended fix is a bounded graceful shutdown in `link-cli` / `link-daemon`
+  followed by process exit, rather than waiting on the inner runtime.
