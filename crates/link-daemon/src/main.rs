@@ -32,7 +32,7 @@ async fn main() -> Result<()> {
         "daemon up — pair this device using the id above"
     );
 
-    let mut api_task = tokio::spawn(api::serve(api::ApiState { node: node.clone() }));
+    let mut api_task = tokio::spawn(api::serve(api::ApiState::new(node.clone())));
     let sync_node = node.clone();
     let sync_task = tokio::spawn(async move {
         let mut inbound = sync_node
