@@ -6,14 +6,36 @@
 
 use link_types::MdceEntry;
 
+use crate::catalog::Retraction;
+
+/// A record considered for an outbound sync message.
+pub trait SyncableRecord {
+    fn may_sync(&self) -> bool;
+}
+
+impl SyncableRecord for MdceEntry {
+    fn may_sync(&self) -> bool {
+        self.visibility.syncs_metadata()
+    }
+}
+
+impl SyncableRecord for Retraction {
+    fn may_sync(&self) -> bool {
+        // Catalog::retractions_since only selects identities the peer's
+        // summary proves it already saw while public. A retraction has none
+        // of the new private entry's payload or metadata.
+        true
+    }
+}
+
 /// Select entries permitted to appear in a sync delta.
 ///
 /// A private entry never syncs—not its payload, metadata, or a tombstone that
 /// reveals that it once existed.
-pub fn syncable(entries: Vec<MdceEntry>) -> Vec<MdceEntry> {
+pub fn syncable<T: SyncableRecord>(entries: Vec<T>) -> Vec<T> {
     entries
         .into_iter()
-        .filter(|entry| entry.visibility.syncs_metadata())
+        .filter(SyncableRecord::may_sync)
         .collect()
 }
 

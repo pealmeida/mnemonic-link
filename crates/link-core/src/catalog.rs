@@ -11,6 +11,7 @@ use std::sync::Mutex;
 use anyhow::{ensure, Context, Result};
 use link_types::MdceEntry;
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 
 pub struct Catalog {
     conn: Mutex<Connection>,
@@ -18,6 +19,15 @@ pub struct Catalog {
 
 /// The newest vector clock observed for each origin device.
 pub type Summary = HashMap<String, u64>;
+
+/// Identifies metadata that a peer previously received and must now remove.
+/// This deliberately contains no fields from the new private entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Retraction {
+    pub scope: String,
+    pub key: String,
+    pub origin_device_id: String,
+}
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS entries (
@@ -39,6 +49,13 @@ CREATE TABLE IF NOT EXISTS entries (
 );
 CREATE INDEX IF NOT EXISTS entries_scope ON entries (scope);
 CREATE INDEX IF NOT EXISTS entries_hash  ON entries (content_hash);
+CREATE TABLE IF NOT EXISTS sync_retractions (
+    scope                 TEXT NOT NULL,
+    key                   TEXT NOT NULL,
+    origin_device_id      TEXT NOT NULL,
+    previous_vector_clock INTEGER NOT NULL,
+    PRIMARY KEY (scope, key)
+);
 ";
 
 impl Catalog {
@@ -75,8 +92,9 @@ impl Catalog {
     /// Insert, or replace only if `entry` wins LWW resolution against what is
     /// stored. The single resolution point required by ADR-6.
     pub fn upsert(&self, entry: &MdceEntry) -> Result<()> {
-        if let Some(existing) = self.get(&entry.scope, &entry.key)? {
-            if !entry.wins_over(&existing) {
+        let existing = self.get(&entry.scope, &entry.key)?;
+        if let Some(existing) = existing.as_ref() {
+            if !entry.wins_over(existing) {
                 return Ok(());
             }
         }
@@ -107,6 +125,35 @@ impl Catalog {
                 entry.deleted as i64,
             ],
         )?;
+        match existing {
+            Some(previous)
+                if previous.visibility.syncs_metadata() && !entry.visibility.syncs_metadata() =>
+            {
+                // The peer must already have observed the prior public record
+                // before we can send this identity back as a retraction.
+                // No private-entry field is stored or transmitted here.
+                conn.execute(
+                    "INSERT OR REPLACE INTO sync_retractions
+                     (scope, key, origin_device_id, previous_vector_clock)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        previous.scope,
+                        previous.key,
+                        previous.origin_device_id,
+                        u64_to_i64(previous.vector_clock, "previous_vector_clock")?,
+                    ],
+                )?;
+            }
+            _ if entry.visibility.syncs_metadata() => {
+                // A later public update supersedes any undelivered retraction:
+                // the update itself will replace the peer's old metadata.
+                conn.execute(
+                    "DELETE FROM sync_retractions WHERE scope = ?1 AND key = ?2",
+                    params![entry.scope, entry.key],
+                )?;
+            }
+            _ => {}
+        }
         Ok(())
     }
 
@@ -193,6 +240,52 @@ impl Catalog {
             params![u64_to_i64(now, "now")?],
         )?;
         Ok(deleted)
+    }
+
+    /// Retractions are sent only to peers whose summary proves they observed
+    /// the prior public version. This avoids revealing a private transition to
+    /// a peer that never knew the entry existed.
+    pub fn retractions_since(&self, have: &Summary) -> Result<Vec<Retraction>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT scope, key, origin_device_id, previous_vector_clock FROM sync_retractions",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                Retraction {
+                    scope: row.get(0)?,
+                    key: row.get(1)?,
+                    origin_device_id: row.get(2)?,
+                },
+                row.get::<_, i64>(3)?,
+            ))
+        })?;
+        let mut retractions = Vec::new();
+        for row in rows {
+            let (retraction, prior_clock) = row?;
+            if have.get(&retraction.origin_device_id).copied().unwrap_or(0)
+                >= i64_to_u64(prior_clock, "previous_vector_clock")?
+            {
+                retractions.push(retraction);
+            }
+        }
+        Ok(retractions)
+    }
+
+    /// Remove a retracted remote record only when it belongs to the origin
+    /// that issued the retraction; a concurrent winner from another origin is
+    /// retained for normal LWW reconciliation.
+    pub fn retract(&self, retraction: &Retraction) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM entries WHERE scope = ?1 AND key = ?2 AND origin_device_id = ?3",
+            params![
+                retraction.scope,
+                retraction.key,
+                retraction.origin_device_id
+            ],
+        )?;
+        Ok(())
     }
 }
 

@@ -120,3 +120,84 @@ async fn reconnecting_sync_sends_only_new_entries() -> Result<()> {
     b.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changing_an_entry_to_private_retracts_remote_metadata() -> Result<()> {
+    let (root, _cleanup) = common::temp_root();
+    let a = LinkNode::start(Config::at(root.join("a"))).await?;
+    let b = LinkNode::start(Config::at(root.join("b"))).await?;
+    common::pair_both_ways(&a, &b).await?;
+    common::wait_for_peer(&a, &b.identity.node_id_string()).await?;
+
+    let public = common::safe_entry("mace/a", "transition", 1, &a);
+    a.catalog.upsert(&public)?;
+    let b_id = b.identity.node_id_string();
+    let initiator = async {
+        link_core::sync::initiate(&a, &b_id).await?;
+        let mut private = public.clone();
+        private.vector_clock = 2;
+        private.visibility = link_types::Visibility::Private;
+        a.catalog.upsert(&private)?;
+        link_core::sync::initiate(&a, &b_id).await
+    };
+    let responder = async {
+        let mut inbound = b.mesh.inbound_sync().expect("sync receiver not yet taken");
+        let first = inbound.recv().await.expect("first sync request");
+        link_core::sync::respond(&b, first.stream).await?;
+        let second = inbound.recv().await.expect("second sync request");
+        link_core::sync::respond(&b, second.stream).await
+    };
+    let (initiated, responded) = tokio::join!(initiator, responder);
+    initiated?;
+    responded?;
+
+    assert!(
+        b.catalog.get("mace/a", "transition")?.is_none(),
+        "a private transition must retract the remote catalog metadata"
+    );
+    a.shutdown().await?;
+    b.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changing_a_private_entry_to_safe_announces_it_as_new() -> Result<()> {
+    let (root, _cleanup) = common::temp_root();
+    let a = LinkNode::start(Config::at(root.join("a"))).await?;
+    let b = LinkNode::start(Config::at(root.join("b"))).await?;
+    common::pair_both_ways(&a, &b).await?;
+    common::wait_for_peer(&a, &b.identity.node_id_string()).await?;
+
+    let mut private = common::safe_entry("mace/a", "announcement", 1, &a);
+    private.visibility = link_types::Visibility::Private;
+    a.catalog.upsert(&private)?;
+    let b_id = b.identity.node_id_string();
+    let initiator = async {
+        link_core::sync::initiate(&a, &b_id).await?;
+        let mut safe = private.clone();
+        safe.vector_clock = 2;
+        safe.visibility = link_types::Visibility::Safe;
+        a.catalog.upsert(&safe)?;
+        link_core::sync::initiate(&a, &b_id).await
+    };
+    let responder = async {
+        let mut inbound = b.mesh.inbound_sync().expect("sync receiver not yet taken");
+        let first = inbound.recv().await.expect("first sync request");
+        link_core::sync::respond(&b, first.stream).await?;
+        let second = inbound.recv().await.expect("second sync request");
+        link_core::sync::respond(&b, second.stream).await
+    };
+    let (initiated, responded) = tokio::join!(initiator, responder);
+    initiated?;
+    responded?;
+
+    let announced = b
+        .catalog
+        .get("mace/a", "announcement")?
+        .expect("private-to-safe entry must be announced as new");
+    assert_eq!(announced.visibility, link_types::Visibility::Safe);
+    assert_eq!(announced.vector_clock, 2);
+    a.shutdown().await?;
+    b.shutdown().await?;
+    Ok(())
+}

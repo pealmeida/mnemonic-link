@@ -4,7 +4,7 @@ use anyhow::{bail, Context, Result};
 use link_types::MdceEntry;
 use serde::{Deserialize, Serialize};
 
-use crate::catalog::Summary;
+use crate::catalog::{Retraction, Summary};
 use crate::transport::{MeshStream, MeshTransport};
 use crate::LinkNode;
 
@@ -14,6 +14,7 @@ pub enum SyncMessage {
     Summary(Summary),
     Request(Summary),
     Delta(Vec<MdceEntry>),
+    Retract(Vec<Retraction>),
     Done,
 }
 
@@ -61,6 +62,26 @@ fn apply_delta(node: &LinkNode, entries: Vec<MdceEntry>) -> Result<usize> {
     Ok(count)
 }
 
+fn apply_retractions(node: &LinkNode, retractions: Vec<Retraction>) -> Result<()> {
+    for retraction in retractions {
+        node.catalog.retract(&retraction)?;
+    }
+    Ok(())
+}
+
+async fn send_retractions(
+    node: &LinkNode,
+    stream: &mut dyn MeshStream,
+    peer_summary: &Summary,
+) -> Result<()> {
+    // A retraction is only emitted for metadata this peer's summary proves it
+    // already saw. It never contains a private entry or its fields.
+    let retractions = filter::syncable(node.catalog.retractions_since(peer_summary)?);
+    stream
+        .send(&encode(&SyncMessage::Retract(retractions))?)
+        .await
+}
+
 /// Start a trusted, bidirectional summary-and-delta sync session.
 pub async fn initiate(node: &LinkNode, peer_node_id: &str) -> Result<SyncStats> {
     let mut stream = node.mesh.open(peer_node_id, crate::alpn::SYNC).await?;
@@ -74,12 +95,17 @@ pub async fn initiate(node: &LinkNode, peer_node_id: &str) -> Result<SyncStats> 
         SyncMessage::Delta(entries) => stats.received += apply_delta(node, entries)?,
         message => bail!("expected sync delta after summary, got {message:?}"),
     }
+    match receive(stream.as_mut()).await? {
+        SyncMessage::Retract(retractions) => apply_retractions(node, retractions)?,
+        message => bail!("expected sync retractions after delta, got {message:?}"),
+    }
     let peer_summary = match receive(stream.as_mut()).await? {
         SyncMessage::Summary(summary) => summary,
         message => bail!("expected peer summary after delta, got {message:?}"),
     };
 
     stats.sent += send_delta(stream.as_mut(), node.catalog.entries_since(&peer_summary)?).await?;
+    send_retractions(node, stream.as_mut(), &peer_summary).await?;
     stream.send(&encode(&SyncMessage::Done)?).await?;
     stream.finish().await?;
     Ok(stats)
@@ -94,12 +120,17 @@ pub async fn respond(node: &LinkNode, mut stream: Box<dyn MeshStream>) -> Result
     };
 
     stats.sent += send_delta(stream.as_mut(), node.catalog.entries_since(&peer_summary)?).await?;
+    send_retractions(node, stream.as_mut(), &peer_summary).await?;
     stream
         .send(&encode(&SyncMessage::Summary(node.catalog.summary()?))?)
         .await?;
     match receive(stream.as_mut()).await? {
         SyncMessage::Delta(entries) => stats.received += apply_delta(node, entries)?,
         message => bail!("expected reciprocal sync delta, got {message:?}"),
+    }
+    match receive(stream.as_mut()).await? {
+        SyncMessage::Retract(retractions) => apply_retractions(node, retractions)?,
+        message => bail!("expected reciprocal sync retractions, got {message:?}"),
     }
     match receive(stream.as_mut()).await? {
         SyncMessage::Done => {}
