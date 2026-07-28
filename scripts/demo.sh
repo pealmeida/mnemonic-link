@@ -8,9 +8,17 @@ WORK=$(mktemp -d "${TMPDIR:-/tmp}/mnemonic-link-demo.XXXXXX")
 DAEMON="$ROOT/target/debug/link-daemon"
 NODE_A_PID=""
 NODE_B_PID=""
+CLEANUP_RUNNING=0
 
 cleanup() {
-  trap - EXIT INT TERM
+  [ "$CLEANUP_RUNNING" -eq 0 ] || return
+  CLEANUP_RUNNING=1
+
+  # A terminal Ctrl-C reaches the shell and both daemon children. Ignore any
+  # later INT/TERM while cleanup is waiting for or reaping those children.
+  trap - EXIT
+  trap '' INT TERM
+  set +e
   for pid in "$NODE_A_PID" "$NODE_B_PID"; do
     [ -n "$pid" ] || continue
     kill -0 "$pid" 2>/dev/null || continue
@@ -30,8 +38,13 @@ cleanup() {
   done
   rm -rf "$WORK"
 }
+
+on_signal() {
+  exit 130
+}
+
 trap cleanup EXIT
-trap 'exit 130' INT TERM
+trap on_signal INT TERM
 
 wait_for_http() {
   local port=$1
@@ -68,7 +81,7 @@ B_NODE=$(json_field "$B_IDENTITY" node_id)
 A_FP=$(json_field "$A_IDENTITY" fingerprint)
 B_FP=$(json_field "$B_IDENTITY" fingerprint)
 
-cat <<EOF
+printf '%s\n' "
 
 MneLINK v0.1 two-node demo is running.
 
@@ -104,6 +117,6 @@ MneLINK v0.1 two-node demo is running.
 Logs and received files live only until this script exits: $WORK
 Press Ctrl-C when you are done. Both daemons will be stopped; a rare forced
 stop after five seconds is the known upstream shutdown issue in ADR-9.
-EOF
+"
 
 while true; do sleep 1; done
