@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- **No new dependencies.** The build environment is offline. Every crate you need is already in `Cargo.toml`. If you believe you need a new crate, stop and report instead of adding one.
+- **No new crates.** The build environment is offline. If you believe you need a new crate, stop and report instead of adding one. Enabling an extra *feature* on an already-vendored crate is fine provided `Cargo.lock` stays unchanged afterwards — check with `git diff --stat Cargo.lock`. (Task 1 legitimately needed `tokio`'s `process` feature this way.)
 - **Every cargo command takes `--offline`.**
 - **ADR-5: iroh types stay in `crates/link-core/src/iroh_adapter.rs`.** No file under `crates/link-core/src/tailnet/` may `use iroh::...`. The bridge talks to iroh only through the `AddressSink` trait defined in Task 3.
 - **The loopback API is never bound to a tailnet address.** `127.0.0.1:9482` stays loopback. The beacon is a separate listener with no routing table.
@@ -1349,6 +1349,281 @@ git commit -m "Add the tailnet sweep
 Queries every online peer's beacon and publishes the answers as reachable
 addresses. A peer is withdrawn only after three consecutive silent sweeps,
 because a single miss usually means busy rather than gone."
+```
+
+---
+
+### Task 4b: Let a peer be visible on two paths at once
+
+**A defect in Task 3, found in review.** `MeshDiscovery.known` is a
+`HashMap<String, PeerInfo>` keyed by node id alone, so a peer seen on both
+the LAN and the tailnet has one slot for two sources. Two consequences, both
+real:
+
+- **Event churn.** `should_emit` compares addresses. mDNS reports
+  `192.168.1.5`, the beacon reports `100.64.0.7`; each announcement differs
+  from the last, so every sweep and every mDNS re-announce emits a change.
+  That is precisely what `should_emit` exists to prevent.
+- **False disappearance.** A laptop that leaves the wifi but stays on the
+  tailnet gets an mDNS `Expired`, which removes the whole entry and emits
+  `Expired` — so it vanishes from the device list while still perfectly
+  reachable.
+
+The transport layer is unaffected: mDNS and `MemoryLookup` are separate
+registries in iroh, so dialling still tries both address sets. This is
+discovery bookkeeping only. But the spec claims a device on both paths just
+works, and today the device list contradicts that.
+
+**Files:**
+- Modify: `crates/link-core/src/iroh_adapter.rs` (`MeshDiscovery.known`, `should_emit`, `record_tailnet_peer`, `expire_peer`, and the mDNS ingest loop)
+
+**Interfaces:**
+- Consumes: `DiscoverySource` (Task 3).
+- Produces: unchanged public signatures — `record_tailnet_peer(PeerInfo)`, `expire_peer(&str)`, `current_peers()`. Only the internal keying changes, plus a new internal `expire_from(&str, DiscoverySource)`.
+
+- [ ] **Step 1: Write the failing test**
+
+Append to the test module in `crates/link-core/src/iroh_adapter.rs`:
+
+```rust
+#[tokio::test]
+async fn a_peer_on_both_paths_survives_losing_one() {
+    let discovery = MeshDiscovery::new();
+    let mut events = discovery.subscribe();
+
+    // Seen on the LAN, then also over the tailnet.
+    discovery
+        .record_peer(PeerInfo {
+            node_id: "peer-a".into(),
+            addrs: vec!["192.168.1.5:41641".into()],
+            source: DiscoverySource::Mdns,
+        })
+        .await;
+    let _ = events.recv().await.unwrap();
+
+    discovery
+        .record_peer(PeerInfo {
+            node_id: "peer-a".into(),
+            addrs: vec!["100.64.0.7:41641".into()],
+            source: DiscoverySource::Tailnet,
+        })
+        .await;
+    let _ = events.recv().await.unwrap();
+
+    // One device, both addresses.
+    let peers = discovery.current_peers().await;
+    assert_eq!(peers.len(), 1, "two sources are still one device");
+    assert_eq!(peers[0].addrs.len(), 2, "both paths are offered to the dialler");
+
+    // Walking out of the building drops the LAN path only.
+    discovery.expire_from("peer-a", DiscoverySource::Mdns).await;
+    let peers = discovery.current_peers().await;
+    assert_eq!(peers.len(), 1, "still reachable over the tailnet");
+    assert_eq!(peers[0].addrs, vec!["100.64.0.7:41641".to_string()]);
+
+    // Only when the last path goes does the device disappear.
+    discovery.expire_from("peer-a", DiscoverySource::Tailnet).await;
+    assert!(discovery.current_peers().await.is_empty());
+    let DiscoveryEvent::Expired { node_id } = events.recv().await.unwrap() else {
+        panic!("expected Expired once the last path went away");
+    };
+    assert_eq!(node_id, "peer-a");
+}
+
+#[tokio::test]
+async fn re_announcing_one_path_does_not_churn_the_other() {
+    let discovery = MeshDiscovery::new();
+    let mut events = discovery.subscribe();
+
+    let lan = PeerInfo {
+        node_id: "peer-a".into(),
+        addrs: vec!["192.168.1.5:41641".into()],
+        source: DiscoverySource::Mdns,
+    };
+    let tailnet = PeerInfo {
+        node_id: "peer-a".into(),
+        addrs: vec!["100.64.0.7:41641".into()],
+        source: DiscoverySource::Tailnet,
+    };
+
+    discovery.record_peer(lan.clone()).await;
+    let _ = events.recv().await.unwrap();
+    discovery.record_peer(tailnet.clone()).await;
+    let _ = events.recv().await.unwrap();
+
+    // Steady state: neither source re-announcing should wake consumers.
+    discovery.record_peer(lan).await;
+    discovery.record_peer(tailnet).await;
+    assert!(
+        events.try_recv().is_err(),
+        "unchanged state on either path must not emit"
+    );
+}
+```
+
+- [ ] **Step 2: Run the tests to verify they fail**
+
+Run: `cargo test -p link-core --offline --lib iroh_adapter`
+Expected: FAIL — `record_peer` and `expire_from` are undefined, and the old single-slot map cannot hold two sources.
+
+- [ ] **Step 3: Key the map by source**
+
+In `crates/link-core/src/iroh_adapter.rs`, change the field (line 369):
+
+```rust
+pub struct MeshDiscovery {
+    tx: broadcast::Sender<DiscoveryEvent>,
+    /// node id → (source → addresses). A device may be visible on the LAN
+    /// and the tailnet at once; losing one path must not hide the device.
+    known: Arc<RwLock<HashMap<String, HashMap<DiscoverySource, Vec<String>>>>>,
+}
+```
+
+`DiscoverySource` needs `Hash`. In `crates/link-types/src/lib.rs`, add it to the derive:
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+```
+
+Replace `should_emit` with a source-aware version:
+
+```rust
+/// Record one source's view of a peer. Returns `true` only when that
+/// source's addresses actually changed, so a peer re-announcing identical
+/// state does not wake consumers several times a second.
+fn merge_source(
+    known: &mut HashMap<String, HashMap<DiscoverySource, Vec<String>>>,
+    info: &PeerInfo,
+) -> bool {
+    let mut addrs = info.addrs.clone();
+    addrs.sort();
+    let by_source = known.entry(info.node_id.clone()).or_default();
+    match by_source.get(&info.source) {
+        Some(prev) if *prev == addrs => false,
+        _ => {
+            by_source.insert(info.source, addrs);
+            true
+        }
+    }
+}
+```
+
+Replace `record_tailnet_peer` and `expire_peer` with source-aware versions,
+keeping `record_tailnet_peer` as a thin wrapper so Task 7 needs no change:
+
+```rust
+    /// Record a peer as seen by one discovery source.
+    pub async fn record_peer(&self, info: PeerInfo) {
+        let mut guard = self.known.write().await;
+        let emit = merge_source(&mut guard, &info);
+        drop(guard);
+        if emit {
+            let _ = self.tx.send(DiscoveryEvent::Seen(info));
+        }
+    }
+
+    /// Convenience wrapper for the tailnet bridge.
+    pub async fn record_tailnet_peer(&self, info: PeerInfo) {
+        self.record_peer(info).await;
+    }
+
+    /// Drop one source's view of a peer. The peer only expires — and only
+    /// emits `Expired` — once no source can still see it.
+    pub async fn expire_from(&self, node_id: &str, source: DiscoverySource) {
+        let mut guard = self.known.write().await;
+        let Some(by_source) = guard.get_mut(node_id) else {
+            return;
+        };
+        by_source.remove(&source);
+        let gone = by_source.is_empty();
+        if gone {
+            guard.remove(node_id);
+        }
+        drop(guard);
+        if gone {
+            let _ = self.tx.send(DiscoveryEvent::Expired {
+                node_id: node_id.to_string(),
+            });
+        }
+    }
+
+    /// Withdraw the tailnet's view of a peer.
+    pub async fn expire_peer(&self, node_id: &str) {
+        self.expire_from(node_id, DiscoverySource::Tailnet).await;
+    }
+```
+
+Update `current_peers` to merge every source's addresses into one `PeerInfo`.
+Report the most direct source when a peer is visible on several, so the UI
+shows "direct" rather than "tailnet" for a device in the same room:
+
+```rust
+    async fn current_peers(&self) -> Vec<PeerInfo> {
+        let guard = self.known.read().await;
+        let mut v: Vec<PeerInfo> = guard
+            .iter()
+            .map(|(node_id, by_source)| {
+                let mut addrs: Vec<String> =
+                    by_source.values().flatten().cloned().collect();
+                addrs.sort();
+                addrs.dedup();
+                // Mdns < Manual < Tailnet in directness.
+                let source = if by_source.contains_key(&DiscoverySource::Mdns) {
+                    DiscoverySource::Mdns
+                } else if by_source.contains_key(&DiscoverySource::Manual) {
+                    DiscoverySource::Manual
+                } else {
+                    DiscoverySource::Tailnet
+                };
+                PeerInfo {
+                    node_id: node_id.clone(),
+                    addrs,
+                    source,
+                }
+            })
+            .collect();
+        v.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+        v
+    }
+```
+
+In `spawn_ingest`, the mDNS loop must now use the source-aware calls. Replace
+its `should_emit` block with `record_peer(info)` on `Discovered`, and its
+`known.write().await.remove(&node_id)` with
+`expire_from(&node_id, DiscoverySource::Mdns)` on `Expired`. `spawn_ingest`
+holds clones of `tx` and `known` rather than `self`; give it a
+`MeshDiscovery` clone instead so it can call these methods.
+
+Also update the existing `tailnet_peers_are_recorded_and_expired` test from
+Task 3, whose `expire_peer` now means "expire the tailnet path" — its
+assertions still hold, since that test only ever uses one source.
+
+- [ ] **Step 4: Run the tests to verify they pass**
+
+Run: `cargo test -p link-core --offline --lib iroh_adapter`
+Expected: PASS, including both new tests.
+
+- [ ] **Step 5: Run the full gate**
+
+```bash
+cargo clippy --workspace --all-targets --offline -- -D warnings
+cargo test --workspace --offline --lib
+cargo test --workspace --offline --no-run
+```
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add crates/link-core/src/iroh_adapter.rs crates/link-types/src/lib.rs
+git commit -m "Let a peer be visible on the LAN and the tailnet at once
+
+Discovery keyed one PeerInfo per node id, so two sources shared one slot: a
+device seen on both paths churned events, and losing either path made it
+vanish from the device list while still reachable on the other.
+
+Keyed by source now. A peer expires only when no source can see it, and
+current_peers merges every path's addresses, reporting the most direct
+source so a device in the same room still reads as direct."
 ```
 
 ---
