@@ -23,7 +23,7 @@ use tokio::sync::{broadcast, mpsc, RwLock};
 use crate::blobs::{BlobProtocol, BlobStore};
 use crate::discovery::{Discovery, DiscoveryEvent};
 use crate::identity::Identity;
-use crate::transport::{InboundOffer, InboundPairing, MeshStream, MeshTransport};
+use crate::transport::{InboundOffer, InboundPairing, InboundSync, MeshStream, MeshTransport};
 use crate::trust::TrustStore;
 
 // Discovery can retain stale LAN addresses while devices restart. A dial must
@@ -44,6 +44,7 @@ pub struct IrohMesh {
     trust: TrustStore,
     pairing_rx: Mutex<Option<mpsc::Receiver<InboundPairing>>>,
     offers_rx: Mutex<Option<mpsc::Receiver<InboundOffer>>>,
+    sync_rx: Mutex<Option<mpsc::Receiver<InboundSync>>>,
     blob_protocol: BlobProtocol,
     accept_task: tokio::task::JoinHandle<()>,
 }
@@ -79,6 +80,7 @@ impl IrohMesh {
 
         let (pairing_tx, pairing_rx) = mpsc::channel(8);
         let (offers_tx, offers_rx) = mpsc::channel(8);
+        let (sync_tx, sync_rx) = mpsc::channel(8);
         let blob_protocol = blobs.protocol();
 
         // Accept loop: drop anything from an untrusted EndpointId before the
@@ -88,6 +90,7 @@ impl IrohMesh {
             trust.clone(),
             pairing_tx,
             offers_tx,
+            sync_tx,
             blob_protocol.clone(),
         );
 
@@ -99,6 +102,7 @@ impl IrohMesh {
             trust,
             pairing_rx: Mutex::new(Some(pairing_rx)),
             offers_rx: Mutex::new(Some(offers_rx)),
+            sync_rx: Mutex::new(Some(sync_rx)),
             blob_protocol,
             accept_task,
         })
@@ -199,6 +203,10 @@ impl MeshTransport for IrohMesh {
     fn inbound_offers(&self) -> Option<mpsc::Receiver<InboundOffer>> {
         self.offers_rx.lock().unwrap().take()
     }
+
+    fn inbound_sync(&self) -> Option<mpsc::Receiver<InboundSync>> {
+        self.sync_rx.lock().unwrap().take()
+    }
 }
 
 fn spawn_accept_loop(
@@ -206,6 +214,7 @@ fn spawn_accept_loop(
     trust: TrustStore,
     pairing_tx: mpsc::Sender<InboundPairing>,
     offers_tx: mpsc::Sender<InboundOffer>,
+    sync_tx: mpsc::Sender<InboundSync>,
     blob_protocol: BlobProtocol,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -213,6 +222,7 @@ fn spawn_accept_loop(
             let trust = trust.clone();
             let pairing_tx = pairing_tx.clone();
             let offers_tx = offers_tx.clone();
+            let sync_tx = sync_tx.clone();
             let blob_protocol = blob_protocol.clone();
             tokio::spawn(async move {
                 let connecting = match incoming.accept() {
@@ -234,6 +244,7 @@ fn spawn_accept_loop(
                 // `&[u8]`, not an Option. Compare it directly.
                 let is_pairing = conn.alpn() == crate::alpn::PAIR;
                 let is_send = conn.alpn() == crate::alpn::SEND;
+                let is_sync = conn.alpn() == crate::alpn::SYNC;
                 let is_blob = conn.alpn() == crate::blobs::IROH_BLOBS_ALPN;
 
                 if !is_pairing && !trust.is_trusted(&remote) {
@@ -300,10 +311,31 @@ fn spawn_accept_loop(
                     return;
                 }
 
+                if is_sync {
+                    let (send, recv) = match conn.accept_bi().await {
+                        Ok(stream) => stream,
+                        Err(err) => {
+                            tracing::debug!(%err, "sync stream never opened");
+                            return;
+                        }
+                    };
+                    let inbound = InboundSync {
+                        stream: Box::new(IrohStream {
+                            send,
+                            recv,
+                            frames: FrameReader::default(),
+                            _conn: Some(conn),
+                        }),
+                    };
+                    if sync_tx.try_send(inbound).is_err() {
+                        tracing::warn!(peer = %remote, "sync queue full; dropping request");
+                    }
+                    return;
+                }
+
                 tracing::info!(peer = %remote, "accepted connection from trusted peer");
-                // M2: hand `conn` to the MDCE sync protocol handler based
-                // on its ALPN. For M0 we hold trusted connections open so
-                // the accept gate has a stable accepted state.
+                // Hold unknown trusted ALPNs open so the accept gate has a
+                // stable accepted state without granting application access.
                 conn.closed().await;
             });
         }
@@ -524,7 +556,10 @@ mod tests {
     #[test]
     fn two_frames_in_one_read_both_emerge() {
         let mut r = FrameReader::default();
-        assert_eq!(r.push(b"one\ntwo\n"), vec![b"one".to_vec(), b"two".to_vec()]);
+        assert_eq!(
+            r.push(b"one\ntwo\n"),
+            vec![b"one".to_vec(), b"two".to_vec()]
+        );
     }
 
     #[test]

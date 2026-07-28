@@ -21,6 +21,11 @@ pub struct InboundOffer {
     pub stream: Box<dyn MeshStream>,
 }
 
+/// An inbound MDCE sync request from a trusted peer.
+pub struct InboundSync {
+    pub stream: Box<dyn MeshStream>,
+}
+
 /// A bidirectional newline-framed message stream to a trusted peer, opened
 /// under a given ALPN (see `crate::alpn`). `send` writes bytes supplied by the
 /// caller, which must include a trailing newline; `recv` returns exactly one
@@ -60,4 +65,7 @@ pub trait MeshTransport: Send + Sync {
 
     /// Take the inbound transfer-offer receiver. Returns `None` if already taken.
     fn inbound_offers(&self) -> Option<tokio::sync::mpsc::Receiver<InboundOffer>>;
+
+    /// Take the inbound MDCE sync receiver. Returns `None` if already taken.
+    fn inbound_sync(&self) -> Option<tokio::sync::mpsc::Receiver<InboundSync>>;
 }

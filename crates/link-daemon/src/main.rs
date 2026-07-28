@@ -32,6 +32,18 @@ async fn main() -> Result<()> {
     );
 
     let mut api_task = tokio::spawn(api::serve(api::ApiState { node: node.clone() }));
+    let sync_node = node.clone();
+    let sync_task = tokio::spawn(async move {
+        let mut inbound = sync_node
+            .mesh
+            .inbound_sync()
+            .expect("sync receiver is only taken by the daemon");
+        while let Some(request) = inbound.recv().await {
+            if let Err(err) = link_core::sync::respond(&sync_node, request.stream).await {
+                tracing::warn!(error = ?err, "inbound sync session failed");
+            }
+        }
+    });
     let mut api_finished = false;
     let mut events = node.mesh.discovery().subscribe();
     loop {
@@ -54,6 +66,8 @@ async fn main() -> Result<()> {
         api_task.abort();
         let _ = api_task.await;
     }
+    sync_task.abort();
+    let _ = sync_task.await;
     let node = Arc::try_unwrap(node).map_err(|_| anyhow::anyhow!("daemon still has node refs"))?;
     node.shutdown().await
 }

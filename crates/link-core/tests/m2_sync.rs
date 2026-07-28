@@ -1,0 +1,80 @@
+use anyhow::Result;
+use link_core::transport::MeshTransport;
+use link_core::{Config, LinkNode};
+
+mod common;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_nodes_converge_on_one_catalog() -> Result<()> {
+    let (root, _cleanup) = common::temp_root();
+    let a = LinkNode::start(Config::at(root.join("a"))).await?;
+    let b = LinkNode::start(Config::at(root.join("b"))).await?;
+    common::pair_both_ways(&a, &b).await?;
+    common::wait_for_peer(&a, &b.identity.node_id_string()).await?;
+
+    a.catalog
+        .upsert(&common::safe_entry("mace/a", "from-a", 1, &a))?;
+    b.catalog
+        .upsert(&common::safe_entry("mace/b", "from-b", 1, &b))?;
+
+    let b_id = b.identity.node_id_string();
+    let respond = async {
+        let mut inbound = b.mesh.inbound_sync().expect("sync receiver not yet taken");
+        let request = inbound.recv().await.expect("sync request");
+        link_core::sync::respond(&b, request.stream).await
+    };
+    let (initiated, responded) = tokio::join!(link_core::sync::initiate(&a, &b_id), respond);
+    initiated?;
+    responded?;
+
+    assert!(
+        a.catalog.get("mace/b", "from-b")?.is_some(),
+        "A missing B entry"
+    );
+    assert!(
+        b.catalog.get("mace/a", "from-a")?.is_some(),
+        "B missing A entry"
+    );
+    a.shutdown().await?;
+    b.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_private_entry_never_reaches_the_peer() -> Result<()> {
+    let (root, _cleanup) = common::temp_root();
+    let a = LinkNode::start(Config::at(root.join("a"))).await?;
+    let b = LinkNode::start(Config::at(root.join("b"))).await?;
+    common::pair_both_ways(&a, &b).await?;
+    common::wait_for_peer(&a, &b.identity.node_id_string()).await?;
+
+    let mut secret = common::safe_entry("vault/health/exams", "hemograma.pdf", 1, &a);
+    secret.visibility = link_types::Visibility::Private;
+    a.catalog.upsert(&secret)?;
+    a.catalog
+        .upsert(&common::safe_entry("mace/a", "public", 1, &a))?;
+
+    let b_id = b.identity.node_id_string();
+    let respond = async {
+        let mut inbound = b.mesh.inbound_sync().expect("sync receiver not yet taken");
+        let request = inbound.recv().await.expect("sync request");
+        link_core::sync::respond(&b, request.stream).await
+    };
+    let (initiated, responded) = tokio::join!(link_core::sync::initiate(&a, &b_id), respond);
+    initiated?;
+    responded?;
+
+    assert!(
+        b.catalog.get("mace/a", "public")?.is_some(),
+        "sync did not run"
+    );
+    assert!(
+        b.catalog
+            .get("vault/health/exams", "hemograma.pdf")?
+            .is_none(),
+        "PRIVATE ENTRY LEAKED TO PEER"
+    );
+    a.shutdown().await?;
+    b.shutdown().await?;
+    Ok(())
+}
