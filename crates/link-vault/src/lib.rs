@@ -9,3 +9,7 @@
 pub mod frontmatter;
 pub mod policy;
 pub mod scan;
+pub mod sync;
+
+pub use policy::{FolderPolicy, VaultConfig};
+pub use sync::{SyncReport, VaultSync};
