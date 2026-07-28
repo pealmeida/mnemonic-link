@@ -80,6 +80,21 @@ enum Command {
         #[command(subcommand)]
         action: TailnetAction,
     },
+    /// Answer inbound pairing requests waiting on the local daemon.
+    Pairing {
+        #[command(subcommand)]
+        action: PairingAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum PairingAction {
+    /// List requests waiting for a decision.
+    Pending,
+    /// Accept a request, after comparing fingerprints on both devices.
+    Accept { node_id: String },
+    /// Refuse a request.
+    Deny { node_id: String },
 }
 
 #[derive(Subcommand)]
@@ -275,6 +290,40 @@ async fn main() -> Result<()> {
             node.shutdown().await?;
         }
 
+        Command::Pairing { action } => match action {
+            PairingAction::Pending => {
+                let body = daemon_request("GET", "/v1/ui/pending_pairings", None)?;
+                let pending: Vec<serde_json::Value> =
+                    serde_json::from_str(&body).context("parsing pending pairings")?;
+                if pending.is_empty() {
+                    println!("No pairing requests are waiting.");
+                } else {
+                    println!(
+                        "Compare each fingerprint against the other device's screen \
+                         before accepting.\n"
+                    );
+                    for p in &pending {
+                        println!(
+                            "  {}  {}  (calls itself {})",
+                            p["fingerprint"].as_str().unwrap_or("?"),
+                            p["node_id"].as_str().unwrap_or("?"),
+                            p["alias"].as_str().unwrap_or("?")
+                        );
+                    }
+                    println!("\nAccept with: link pairing accept <node-id>");
+                }
+            }
+            PairingAction::Accept { node_id } => {
+                let body = format!("{{\"nodeId\":\"{}\",\"accept\":true}}", json_escape(&node_id));
+                daemon_request("POST", "/v1/ui/respond_pairing", Some(&body))?;
+                println!("Accepted. The device is now paired.");
+            }
+            PairingAction::Deny { node_id } => {
+                let body = format!("{{\"nodeId\":\"{}\",\"accept\":false}}", json_escape(&node_id));
+                daemon_request("POST", "/v1/ui/respond_pairing", Some(&body))?;
+                println!("Denied.");
+            }
+        },
         Command::Tailnet { action } => {
             let node = LinkNode::start(config).await?;
             match action {
@@ -319,36 +368,45 @@ fn discovery_source_name(source: DiscoverySource) -> &'static str {
     }
 }
 
-fn post_push(scope: &str, key: &str, text: &str) -> Result<String> {
+/// Minimal HTTP/1.1 client for the local daemon API.
+///
+/// Deliberately hand-rolled: the CLI carries no HTTP client dependency and
+/// speaks to exactly one loopback origin.
+fn daemon_request(method: &str, path: &str, body: Option<&str>) -> Result<String> {
     use std::io::{Read, Write};
 
-    let body = format!(
-        "{{\"scope\":\"{}\",\"key\":\"{}\",\"text\":\"{}\"}}",
-        json_escape(scope),
-        json_escape(key),
-        json_escape(text)
-    );
+    let body = body.unwrap_or("");
     let request = format!(
-        "POST /v1/context/push HTTP/1.1\r\n\
+        "{method} {path} HTTP/1.1\r\n\
          host: 127.0.0.1:9482\r\n\
          content-type: application/json\r\n\
          content-length: {}\r\n\
-         connection: close\r\n\r\n{}",
-        body.len(),
-        body
+         connection: close\r\n\r\n{body}",
+        body.len()
     );
 
-    let mut stream = std::net::TcpStream::connect(("127.0.0.1", 9482))
-        .context("connecting to local link-daemon API on 127.0.0.1:9482")?;
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", 9482)).context(
+        "connecting to the local link-daemon API on 127.0.0.1:9482; is the daemon running?",
+    )?;
     stream.write_all(request.as_bytes())?;
 
     let mut response = String::new();
     stream.read_to_string(&mut response)?;
     let (head, body) = response.split_once("\r\n\r\n").unwrap_or((&response, ""));
     if !head.starts_with("HTTP/1.1 200") {
-        anyhow::bail!("push failed: {head}\n{body}");
+        anyhow::bail!("daemon refused {method} {path}: {head}\n{body}");
     }
     Ok(body.to_string())
+}
+
+fn post_push(scope: &str, key: &str, text: &str) -> Result<String> {
+    let body = format!(
+        "{{\"scope\":\"{}\",\"key\":\"{}\",\"text\":\"{}\"}}",
+        json_escape(scope),
+        json_escape(key),
+        json_escape(text)
+    );
+    daemon_request("POST", "/v1/context/push", Some(&body))
 }
 
 fn json_escape(value: &str) -> String {

@@ -3103,6 +3103,7 @@ dependencies = [
  "clap",
  "link-core",
  "link-types",
+ "serde_json",
  "tokio",
  "tracing-subscriber",
 ]
