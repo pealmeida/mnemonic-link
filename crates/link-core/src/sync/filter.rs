@@ -1,0 +1,66 @@
+//! The MDCE sync leak boundary.
+//!
+//! Every entry that leaves this device passes through `syncable` immediately
+//! before it is sent. Keep this function small enough to audit at a glance:
+//! once private metadata is on the wire there is no recovery.
+
+use link_types::MdceEntry;
+
+/// Select entries permitted to appear in a sync delta.
+///
+/// A private entry never syncs—not its payload, metadata, or a tombstone that
+/// reveals that it once existed.
+pub fn syncable(entries: Vec<MdceEntry>) -> Vec<MdceEntry> {
+    entries
+        .into_iter()
+        .filter(|entry| entry.visibility.syncs_metadata())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use link_types::{MdceEntry, Visibility};
+
+    fn e(key: &str, visibility: Visibility) -> MdceEntry {
+        MdceEntry {
+            id: key.into(),
+            scope: "vault/x".into(),
+            key: key.into(),
+            content_hash: "b3_00".into(),
+            content_size: 1,
+            origin_device_id: "o".into(),
+            vector_clock: 1,
+            modified_at: 1,
+            ttl_seconds: None,
+            tags: vec![],
+            visibility,
+            provider: None,
+            derived_from: None,
+            deleted: false,
+        }
+    }
+
+    #[test]
+    fn private_entries_are_never_syncable() {
+        let out = syncable(vec![
+            e("a", Visibility::Private),
+            e("b", Visibility::MeshLocked),
+            e("c", Visibility::Safe),
+        ]);
+        let keys: Vec<&str> = out.iter().map(|entry| entry.key.as_str()).collect();
+        assert_eq!(keys, vec!["b", "c"], "private must be dropped");
+    }
+
+    #[test]
+    fn an_all_private_set_yields_nothing() {
+        assert!(syncable(vec![e("a", Visibility::Private)]).is_empty());
+    }
+
+    #[test]
+    fn a_private_tombstone_is_also_withheld() {
+        let mut tombstone = e("a", Visibility::Private);
+        tombstone.deleted = true;
+        assert!(syncable(vec![tombstone]).is_empty());
+    }
+}
