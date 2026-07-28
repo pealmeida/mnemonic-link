@@ -199,7 +199,7 @@ async fn main() -> Result<()> {
             .inbound_pairing()
             .expect("pairing receiver is only taken by the daemon");
         while let Some(request) = inbound.recv().await {
-            match link_core::pairing::respond(&pair_node, request, &pair_alias, |_, _| {
+            match link_core::pairing::respond(&pair_node, request, &pair_alias, |_, _| async move {
                 insecure_auto_accept_pairing
             })
             .await

@@ -18,7 +18,13 @@ use crate::LinkNode;
 
 // Pairing runs before trust exists, so a broken or hostile peer must not be
 // able to hold either side's task indefinitely after a connection is made.
-pub const PAIRING_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Budget for a whole pairing handshake, including the human deciding.
+///
+/// Deliberately generous: the confirm callback may be a person comparing
+/// fingerprints on two screens, not just a network round trip. A peer that
+/// stalls therefore occupies one task for two minutes — acceptable, because
+/// pairing is rare and each connection is handled independently.
+pub const PAIRING_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -46,14 +52,18 @@ pub fn decode(bytes: &[u8]) -> Result<PairMessage> {
 
 /// Initiator half. Confirms locally first, then dials, so a typo'd NodeId
 /// never even opens a connection.
-pub async fn initiate(
+pub async fn initiate<F, Fut>(
     node: &LinkNode,
     target: &str,
     alias: &str,
-    confirm: impl FnOnce(&str) -> bool,
-) -> Result<Option<TrustedPeer>> {
+    confirm: F,
+) -> Result<Option<TrustedPeer>>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
     let fingerprint = fingerprint_of_str(target)?;
-    if !confirm(&fingerprint) {
+    if !confirm(fingerprint.clone()).await {
         return Ok(None);
     }
 
@@ -128,12 +138,16 @@ async fn initiate_handshake(
 
 /// Responder half. `confirm` is handed the initiator's fingerprint and the
 /// alias it announced.
-pub async fn respond(
+pub async fn respond<F, Fut>(
     node: &LinkNode,
     inbound: InboundPairing,
     alias: &str,
-    confirm: impl FnOnce(&str, &str) -> bool,
-) -> Result<Option<TrustedPeer>> {
+    confirm: F,
+) -> Result<Option<TrustedPeer>>
+where
+    F: FnOnce(String, String) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
     let peer_id = inbound.node_id.clone();
     match tokio::time::timeout(
         PAIRING_HANDSHAKE_TIMEOUT,
@@ -149,12 +163,16 @@ pub async fn respond(
     }
 }
 
-async fn respond_handshake(
+async fn respond_handshake<F, Fut>(
     node: &LinkNode,
     inbound: InboundPairing,
     alias: &str,
-    confirm: impl FnOnce(&str, &str) -> bool,
-) -> Result<Option<TrustedPeer>> {
+    confirm: F,
+) -> Result<Option<TrustedPeer>>
+where
+    F: FnOnce(String, String) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
     let InboundPairing {
         node_id,
         mut stream,
@@ -201,7 +219,7 @@ async fn respond_handshake(
             return Err(err);
         }
     };
-    if !confirm(&fingerprint, &peer_alias) {
+    if !confirm(fingerprint.clone(), peer_alias.clone()).await {
         if let Err(err) = stream.send(&encode(&PairMessage::Reject)).await {
             let _ = stream.close().await;
             return Err(err);
@@ -255,5 +273,36 @@ mod tests {
     #[test]
     fn decode_rejects_garbage() {
         assert!(decode(b"not json\n").is_err());
+    }
+}
+
+#[cfg(test)]
+mod consent_tests {
+    /// The confirm callback must be able to await. Without this a daemon
+    /// cannot ask a human — it can only answer instantly, which is why
+    /// inbound pairing was rejected outright before M7.
+    #[tokio::test]
+    async fn a_confirm_callback_may_await() {
+        async fn ask(_fingerprint: String, _alias: String) -> bool {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            true
+        }
+        fn accepts<F, Fut>(_f: F)
+        where
+            F: FnOnce(String, String) -> Fut,
+            Fut: std::future::Future<Output = bool>,
+        {
+        }
+        accepts(ask);
+    }
+
+    /// A human needs longer than a network round trip. The handshake budget
+    /// must leave room for someone to compare fingerprints and answer.
+    #[test]
+    fn the_handshake_budget_accommodates_a_human() {
+        assert!(
+            super::PAIRING_HANDSHAKE_TIMEOUT >= std::time::Duration::from_secs(90),
+            "a 30s budget expires while the user is still reading the fingerprint"
+        );
     }
 }

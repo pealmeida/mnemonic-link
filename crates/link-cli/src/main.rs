@@ -201,7 +201,9 @@ async fn main() -> Result<()> {
                     }
                     req = inbound.recv() => req.context("pairing channel closed")?,
                 };
-                match link_core::pairing::respond(&node, req, &alias, |fp, peer_alias| {
+                // `prompt_yes_no` blocks on stdin. That is fine here: the CLI
+                // is doing nothing else while it waits for the human.
+                match link_core::pairing::respond(&node, req, &alias, |fp, peer_alias| async move {
                     prompt_yes_no(&format!(
                         "pair with \"{peer_alias}\"?\n  its fingerprint: {fp}\n  \
                          confirm this matches the other device's screen"
@@ -214,7 +216,7 @@ async fn main() -> Result<()> {
                 }
             } else {
                 let target = node_id.context("provide a NodeId, or use --listen")?;
-                match link_core::pairing::initiate(&node, &target, &alias, |fp| {
+                match link_core::pairing::initiate(&node, &target, &alias, |fp| async move {
                     prompt_yes_no(&format!(
                         "pair with {fp}?\n  confirm this matches the other device's screen"
                     ))

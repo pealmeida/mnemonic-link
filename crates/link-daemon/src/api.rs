@@ -493,7 +493,7 @@ async fn pair_device(
     State(state): State<ApiState>,
     Json(req): Json<PairRequest>,
 ) -> Result<Json<link_types::TrustedPeer>, Response> {
-    let peer = link_core::pairing::initiate(&state.node, &req.node_id, &state.alias, |_| true)
+    let peer = link_core::pairing::initiate(&state.node, &req.node_id, &state.alias, |_| async { true })
         .await
         .map_err(internal_error)?
         .ok_or_else(|| StatusCode::CONFLICT.into_response())?;

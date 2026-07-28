@@ -81,7 +81,7 @@ async fn pairing_dial_to_an_unreachable_node_id_times_out() -> Result<()> {
             &node,
             &unreachable.node_id_string(),
             "node",
-            |_fp| true,
+            |_fp| async { true },
         ),
     )
     .await
@@ -108,11 +108,11 @@ async fn both_sides_confirming_pairs_both_trust_stores() -> Result<()> {
     let b_id = b.identity.node_id_string();
     let responder = tokio::spawn(async move {
         let req = inbound.recv().await.expect("pairing request");
-        let paired = link_core::pairing::respond(&b, req, "node-b", |_fp, _alias| true).await;
+        let paired = link_core::pairing::respond(&b, req, "node-b", |_fp, _alias| async { true }).await;
         (paired, b)
     });
 
-    let paired = link_core::pairing::initiate(&a, &b_id, "node-a", |_fp| true).await?;
+    let paired = link_core::pairing::initiate(&a, &b_id, "node-a", |_fp| async { true }).await?;
     let peer = paired.expect("initiator should have paired");
     assert_eq!(peer.node_id, b_id);
     assert!(a.trust.is_trusted(&b_id));
@@ -138,11 +138,11 @@ async fn a_responder_refusal_leaves_both_trust_stores_empty() -> Result<()> {
     let a_id = a.identity.node_id_string();
     let responder = tokio::spawn(async move {
         let req = inbound.recv().await.expect("pairing request");
-        let out = link_core::pairing::respond(&b, req, "node-b", |_fp, _alias| false).await;
+        let out = link_core::pairing::respond(&b, req, "node-b", |_fp, _alias| async { false }).await;
         (out, b)
     });
 
-    let paired = link_core::pairing::initiate(&a, &b_id, "node-a", |_fp| true).await?;
+    let paired = link_core::pairing::initiate(&a, &b_id, "node-a", |_fp| async { true }).await?;
     assert!(paired.is_none(), "initiator must not pair after a refusal");
     assert!(!a.trust.is_trusted(&b_id));
 

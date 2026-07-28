@@ -55,10 +55,10 @@ pub async fn pair_both_ways(a: &LinkNode, b: &LinkNode) -> Result<()> {
             .inbound_pairing()
             .context("B pairing receiver already taken")?;
         let request = inbound.recv().await.context("B pairing channel closed")?;
-        link_core::pairing::respond(b, request, "node-b", |_fingerprint, _alias| true).await
+        link_core::pairing::respond(b, request, "node-b", |_fingerprint, _alias| async { true }).await
     };
     let (a_result, b_result) = tokio::join!(
-        link_core::pairing::initiate(a, &b_id, "node-a", |_fingerprint| true),
+        link_core::pairing::initiate(a, &b_id, "node-a", |_fingerprint| async { true }),
         b_respond
     );
     a_result?.context("A pairing was unexpectedly rejected")?;
@@ -71,10 +71,10 @@ pub async fn pair_both_ways(a: &LinkNode, b: &LinkNode) -> Result<()> {
             .inbound_pairing()
             .context("A pairing receiver already taken")?;
         let request = inbound.recv().await.context("A pairing channel closed")?;
-        link_core::pairing::respond(a, request, "node-a", |_fingerprint, _alias| true).await
+        link_core::pairing::respond(a, request, "node-a", |_fingerprint, _alias| async { true }).await
     };
     let (b_result, a_result) = tokio::join!(
-        link_core::pairing::initiate(b, &a_id, "node-b", |_fingerprint| true),
+        link_core::pairing::initiate(b, &a_id, "node-b", |_fingerprint| async { true }),
         a_respond
     );
     b_result?.context("B pairing was unexpectedly rejected")?;
