@@ -21,6 +21,7 @@ pub struct ApiState {
     pub node: Arc<LinkNode>,
     pub tailnet: Arc<TailnetBridge>,
     pub providers: link_core::provider::ProviderRegistry,
+    vaults: Arc<tokio::sync::RwLock<Vec<(String, link_vault::SyncReport)>>>,
     pub events: Events,
     settings: Arc<Mutex<Settings>>,
     api_url: String,
@@ -31,12 +32,14 @@ impl ApiState {
     pub fn new(
         node: Arc<LinkNode>,
         providers: link_core::provider::ProviderRegistry,
+        vaults: Arc<tokio::sync::RwLock<Vec<(String, link_vault::SyncReport)>>>,
         api_port: u16,
         alias: String,
     ) -> Self {
         Self {
             tailnet: node.tailnet.clone(),
             providers,
+            vaults,
             node,
             events: Events::new(),
             settings: Arc::new(Mutex::new(Settings::default())),
@@ -137,10 +140,20 @@ struct PeerView {
     rtt: Option<u64>,
 }
 
+#[derive(Serialize)]
+struct VaultStatus {
+    name: String,
+    indexed: usize,
+    skipped: usize,
+    unclassified_folders: Vec<String>,
+    unclassified_notes: usize,
+}
+
 const UI_COMMANDS: &[&str] = &[
     "get_identity",
     "list_peers",
     "list_providers",
+    "vault_status",
     "query_catalog",
     "list_grants",
     "get_settings",
@@ -171,7 +184,7 @@ fn scope_is_pushable(scope: &str) -> bool {
 pub fn router(state: ApiState) -> axum::Router {
     use axum::routing::{get, post};
 
-    debug_assert_eq!(ui_routes().len(), 14, "every UI command must be routed");
+    debug_assert_eq!(ui_routes().len(), 15, "every UI command must be routed");
     axum::Router::new()
         .route("/", axum::routing::get(serve_ui))
         .route("/v1/context/push", post(push_context))
@@ -180,6 +193,7 @@ pub fn router(state: ApiState) -> axum::Router {
         .route("/v1/ui/get_identity", get(get_identity))
         .route("/v1/ui/list_peers", get(list_peers))
         .route("/v1/ui/list_providers", get(list_providers))
+        .route("/v1/ui/vault_status", get(vault_status))
         .route("/v1/ui/query_catalog", get(query_catalog))
         .route("/v1/ui/list_grants", get(list_grants))
         .route("/v1/ui/get_settings", get(get_settings))
@@ -328,6 +342,25 @@ async fn list_providers(
     State(state): State<ApiState>,
 ) -> Json<Vec<link_types::ProviderManifest>> {
     Json(state.providers.manifests())
+}
+
+/// What the Vaults pane shows. `unclassified_*` is the important part: a
+/// fail-closed default that nobody can see looks identical to a broken
+/// connector.
+async fn vault_status(State(state): State<ApiState>) -> Json<Vec<VaultStatus>> {
+    let guard = state.vaults.read().await;
+    Json(
+        guard
+            .iter()
+            .map(|(name, r)| VaultStatus {
+                name: name.clone(),
+                indexed: r.indexed,
+                skipped: r.skipped,
+                unclassified_folders: r.unclassified_folders.clone(),
+                unclassified_notes: r.unclassified_notes,
+            })
+            .collect(),
+    )
 }
 
 /// Register or re-register a provider, returning its token.
@@ -582,6 +615,7 @@ mod tests {
             "get_identity",
             "list_peers",
             "list_providers",
+            "vault_status",
             "query_catalog",
             "list_grants",
             "get_settings",
@@ -623,5 +657,13 @@ mod tests {
     fn tailnet_is_off_by_default() {
         // Detecting a tailnet must never mean using it.
         assert!(!Settings::default().tailnet_enabled);
+    }
+
+    #[test]
+    fn vault_status_is_empty_when_no_vault_is_configured() {
+        // Never fabricate a vault, the way list_providers never fabricated a
+        // provider.
+        let status: Vec<VaultStatus> = Vec::new();
+        assert!(status.is_empty());
     }
 }

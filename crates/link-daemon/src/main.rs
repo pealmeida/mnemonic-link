@@ -120,9 +120,58 @@ async fn main() -> Result<()> {
 
     let providers =
         link_core::provider::ProviderRegistry::load_or_default(&node.config.providers_path())?;
+    // Vault connectors run in this process but hold only a provider's
+    // rights: each registers its manifest and pushes under that authority,
+    // with no privileged path of its own.
+    let vault_status: Arc<tokio::sync::RwLock<Vec<(String, link_vault::SyncReport)>>> =
+        Arc::new(tokio::sync::RwLock::new(Vec::new()));
+    let vaults: Vec<link_vault::VaultConfig> = {
+        let path = node.config.vaults_path();
+        if path.exists() {
+            let raw = std::fs::read_to_string(&path)
+                .with_context(|| format!("reading {}", path.display()))?;
+            serde_json::from_str(&raw).context("vaults.json is malformed")?
+        } else {
+            Vec::new()
+        }
+    };
+    let mut vault_tasks = Vec::new();
+    for config in vaults {
+        let name = config.name.clone();
+        // A vault that cannot register must not stop the daemon: the other
+        // vaults, the mesh and the API all still work without it.
+        let token = match providers.register(config.manifest()) {
+            Ok(token) => token,
+            Err(err) => {
+                tracing::warn!(vault = %name, %err, "vault could not register; skipping it");
+                continue;
+            }
+        };
+        let mut sync = link_vault::VaultSync::new(config, token);
+        let node = node.clone();
+        let status = vault_status.clone();
+        vault_tasks.push(tokio::spawn(async move {
+            loop {
+                match sync.sync_once(&node).await {
+                    Ok(report) => {
+                        let mut guard = status.write().await;
+                        guard.retain(|(n, _)| n != &name);
+                        guard.push((name.clone(), report));
+                    }
+                    Err(err) => {
+                        // A vault that is unplugged, unmounted or renamed
+                        // must not take the daemon down with it.
+                        tracing::warn!(vault = %name, %err, "vault scan failed");
+                    }
+                }
+                tokio::time::sleep(link_vault::sync::POLL_INTERVAL).await;
+            }
+        }));
+    }
     let api_state = api::ApiState::new(
         node.clone(),
         providers,
+        vault_status,
         args.api_port,
         args.alias.clone(),
     );
@@ -197,6 +246,10 @@ async fn main() -> Result<()> {
     let _ = pairing_task.await;
     transfer_task.abort();
     let _ = transfer_task.await;
+    for vault_task in vault_tasks {
+        vault_task.abort();
+        let _ = vault_task.await;
+    }
     let node = Arc::try_unwrap(node).map_err(|_| anyhow::anyhow!("daemon still has node refs"))?;
     node.shutdown().await
 }

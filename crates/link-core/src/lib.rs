@@ -86,6 +86,10 @@ impl Config {
         self.data_dir.join("providers.json")
     }
 
+    pub fn vaults_path(&self) -> PathBuf {
+        self.data_dir.join("vaults.json")
+    }
+
     pub fn catalog_path(&self) -> PathBuf {
         self.data_dir.join("catalog.db")
     }

@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 link-core = { workspace = true }
 link-types = { workspace = true }
+link-vault = { workspace = true }
 tokio = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
