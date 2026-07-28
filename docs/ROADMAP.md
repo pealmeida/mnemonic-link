@@ -79,7 +79,22 @@ and a remote fetch of the locked blob triggers a consent prompt.
 reconciles a day of missed catalog changes in under a few seconds of
 foreground time.
 
+## M5 — Tailnet bridge
+
+- `tailscale status --json` as a peer source behind the `StatusSource` trait.
+- An identity beacon bound to this device's tailnet address, serving one
+  read-only document and nothing else.
+- Tailnet-learned addresses reach iroh through `MemoryLookup`, so dialling
+  and pairing are unchanged.
+- Opt-in, surfaced in Settings and through `link tailnet`.
+
+**Accepted when:** two machines on different physical networks, joined to
+one tailnet, discover each other, pair with fingerprint confirmation,
+transfer a file, and converge their catalogs; a `private` entry still never
+crosses; an unpaired tailnet member is refused at both accept and dial.
+
 ## Out of scope for v1 (unchanged from PRD)
 
-- Global internet relay / NAT hole-punching without local network access.
+- A MneLINK-operated internet relay, or NAT hole-punching through one.
+  Cross-network reach comes from the user's own overlay instead (M5, ADR-10).
 - Hierarchical permissions beyond visibility + per-device consent grants.

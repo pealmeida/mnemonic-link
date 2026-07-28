@@ -353,6 +353,11 @@ async fn set_setting(
     if let Some(enable) = tailnet_enable {
         if enable {
             if let Err(err) = state.tailnet.enable().await {
+                // The setting was stored optimistically above. Put it back:
+                // Settings claiming the bridge is on while it is off is a
+                // lie the user has no way to correct, since re-sending
+                // `true` would look like a no-op.
+                state.settings.lock().unwrap().tailnet_enabled = false;
                 return (StatusCode::BAD_REQUEST, err.to_string()).into_response();
             }
         } else {

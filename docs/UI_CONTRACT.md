@@ -33,6 +33,24 @@ at `http://127.0.0.1:9482/`.
 `kind` is one of `laptop` / `desktop` / `phone` — presentation only, not a
 protocol concept. `decision` is `once` / `always` / `deny`.
 
+### `GET /v1/ui/tailnet_status`
+
+```json
+{ "availability": { "state": "available", "peers": 3 }, "enabled": false }
+```
+
+`availability.state` is one of `not-installed`, `inactive` (with a `reason`
+carrying Tailscale's own backend state, e.g. `NeedsLogin`), or `available`
+(with `peers`, the count of online tailnet devices — not the count running
+MneLINK, which is only known after a sweep).
+
+### `tailnet_enabled` setting
+
+`POST /v1/ui/set_setting` with `{"key":"tailnet_enabled","value":true}`
+starts the bridge, and `false` stops it. Defaults to `false`: detecting a
+tailnet never means using it. Returns 400 with an explanation when Tailscale
+is absent or not logged in.
+
 ### `MdceEntryView`
 
 A flattened view of `link_types::MdceEntry` plus two display conveniences:

@@ -13,6 +13,7 @@ pub fn temp_root() -> (PathBuf, Cleanup) {
     (root, cleanup)
 }
 
+#[allow(dead_code)]
 pub async fn wait_for_peer(node: &LinkNode, peer_id: &str) -> Result<()> {
     let mut events = node.mesh.discovery().subscribe();
     let deadline = tokio::time::sleep(Duration::from_secs(30));

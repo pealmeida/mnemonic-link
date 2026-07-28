@@ -96,3 +96,45 @@ Consequences and follow-ups:
 - If it ever affects a user-facing path rather than just process exit, the
   intended fix is a bounded graceful shutdown in `link-cli` / `link-daemon`
   followed by process exit, rather than waiting on the inner runtime.
+
+## ADR-10 — Tailscale as a reachability provider, never a trust provider
+**Status:** accepted for M5.
+
+mDNS stops at the subnet boundary, and the roadmap ruled out a global relay
+because it means depending on someone else's server. Tailscale resolves that
+tension: it is a WireGuard overlay the *user* already owns, so bridging over
+it extends reach without MneLINK adding infrastructure of its own.
+
+The bridge supplies **reachability only**. A device on the tailnet that has
+not paired gets exactly what an unpaired device on a café LAN gets: nothing.
+Pairing still requires mutual fingerprint confirmation, `open()` still
+refuses untrusted dials, the accept loop still drops untrusted connections
+outside the pairing ALPN, and the visibility ladder is unchanged — there is
+no LAN-only tier, so `sync/filter.rs` was not touched.
+
+Consequences:
+
+- Discovery needs an identity beacon. iroh cannot dial a bare IP:
+  `EndpointAddr` requires an `EndpointId`, because the peer's public key is
+  pinned into TLS verification. An unknown peer therefore cannot be found by
+  probing. The beacon publishes exactly what mDNS already broadcasts
+  unauthenticated to every LAN we join — endpoint id, alias, fingerprint,
+  socket addresses — to a smaller, authenticated set of devices.
+- The beacon is hand-rolled over `tokio::net` rather than built on axum, so
+  that "this listener can never serve anything but identity" is structural
+  rather than a test that can regress.
+- The loopback API is never bound to a tailnet address. This is an
+  invariant, not a default.
+- **The honest tradeoff:** Tailscale's coordination server learns device
+  metadata — which devices exist, when they are online — and DERP relays may
+  carry encrypted packets when no direct path can be established. MneLINK
+  adds no server of its own and cannot reach anything through Tailscale's
+  infrastructure without the user's own account. Users wanting the
+  coordination plane self-hosted can run Headscale. We expect that to work
+  unmodified, since the bridge only shells out to the `tailscale` CLI and
+  reads its JSON, both of which Headscale leaves alone — but this is
+  reasoning from the interface, not a tested claim. Nothing in the test
+  suite exercises Headscale.
+- The bridge is opt-in. Detecting a tailnet does not mean using it.
+- Zero new dependencies: `MemoryLookup` ships with iroh, status comes from a
+  subprocess, the beacon uses `tokio::net`.
