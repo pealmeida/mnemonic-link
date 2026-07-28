@@ -30,6 +30,16 @@ impl BlobStore {
         Ok(Self { inner })
     }
 
+    /// Stop the store actor and its dedicated runtime before dropping the
+    /// final handle.
+    pub async fn shutdown(&self) -> Result<()> {
+        self.inner
+            .shutdown()
+            .await
+            .context("shutting down blob store")?;
+        Ok(())
+    }
+
     pub async fn add_path(&self, path: &Path) -> Result<(String, u64)> {
         let size = std::fs::metadata(path)
             .with_context(|| format!("reading metadata for {}", path.display()))?

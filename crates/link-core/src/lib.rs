@@ -20,8 +20,13 @@ pub mod transport;
 pub mod trust;
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
+
+// FsStore owns a separate Tokio runtime. Bound its shutdown so an unhealthy
+// store cannot hold application teardown indefinitely.
+const BLOB_STORE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Application-Layer Protocol Negotiation ids for MneLINK streams.
 pub mod alpn {
@@ -117,13 +122,25 @@ impl LinkNode {
         })
     }
 
-    /// Gracefully shut down the transport.
+    /// Gracefully shut down the transport and blob store.
     pub async fn shutdown(self) -> Result<()> {
         let Self { mesh, blobs, .. } = self;
-        // The mesh's blob protocol is the last store owner after its accept
-        // task is cancelled. Drop the application handle first so protocol
-        // shutdown can terminate its actor cleanly.
+        // The mesh owns the blob protocol's store clone. Its shutdown first
+        // stops the accept task and protocol, releasing that clone before the
+        // application store actor is told to exit.
+        mesh.shutdown().await?;
+
+        match tokio::time::timeout(BLOB_STORE_SHUTDOWN_TIMEOUT, blobs.shutdown()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => tracing::warn!(error = ?err, "failed to shut down blob store"),
+            Err(_) => {
+                tracing::warn!(
+                    timeout_secs = BLOB_STORE_SHUTDOWN_TIMEOUT.as_secs(),
+                    "timed out shutting down blob store"
+                );
+            }
+        }
         drop(blobs);
-        mesh.shutdown().await
+        Ok(())
     }
 }
