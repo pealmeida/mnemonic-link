@@ -235,6 +235,7 @@ mod test_support {
         let state = link_daemon::api::ApiState::new(
             node.clone(),
             providers,
+            link_daemon::pairing_queue::PairingQueue::new(),
             vaults,
             9482,
             "HTTP integration test".into(),

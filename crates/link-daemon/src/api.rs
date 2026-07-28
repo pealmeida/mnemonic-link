@@ -22,6 +22,7 @@ pub struct ApiState {
     pub node: Arc<LinkNode>,
     pub tailnet: Arc<TailnetBridge>,
     pub providers: link_core::provider::ProviderRegistry,
+    pub pairings: crate::pairing_queue::PairingQueue,
     vaults: Arc<tokio::sync::RwLock<Vec<(String, link_vault::SyncReport)>>>,
     pub events: Events,
     settings: Arc<Mutex<Settings>>,
@@ -34,6 +35,7 @@ impl ApiState {
     pub fn new(
         node: Arc<LinkNode>,
         providers: link_core::provider::ProviderRegistry,
+        pairings: crate::pairing_queue::PairingQueue,
         vaults: Arc<tokio::sync::RwLock<Vec<(String, link_vault::SyncReport)>>>,
         api_port: u16,
         alias: String,
@@ -42,6 +44,7 @@ impl ApiState {
         Self {
             tailnet: node.tailnet.clone(),
             providers,
+            pairings,
             vaults,
             node,
             events: Events::new(),
@@ -148,6 +151,8 @@ const UI_COMMANDS: &[&str] = &[
     "send_payload",
     "push_context",
     "respond_consent",
+    "pending_pairings",
+    "respond_pairing",
 ];
 
 pub fn ui_routes() -> Vec<&'static str> {
@@ -167,7 +172,7 @@ fn scope_is_pushable(scope: &str) -> bool {
 pub fn router(state: ApiState) -> axum::Router {
     use axum::routing::{get, post};
 
-    debug_assert_eq!(ui_routes().len(), 15, "every UI command must be routed");
+    debug_assert_eq!(ui_routes().len(), 17, "every UI command must be routed");
     axum::Router::new()
         .route("/", axum::routing::get(serve_ui))
         .route("/v1/context/push", post(push_context))
@@ -188,6 +193,8 @@ pub fn router(state: ApiState) -> axum::Router {
         .route("/v1/ui/send_payload", post(send_payload))
         .route("/v1/ui/push_context", post(push_context))
         .route("/v1/ui/respond_consent", post(not_implemented))
+        .route("/v1/ui/pending_pairings", get(pending_pairings))
+        .route("/v1/ui/respond_pairing", post(respond_pairing))
         .with_state(state)
 }
 
@@ -498,6 +505,38 @@ async fn pair_device(
     Ok(Json(peer))
 }
 
+#[derive(Deserialize)]
+struct RespondPairingRequest {
+    #[serde(rename = "nodeId")]
+    node_id: String,
+    accept: bool,
+}
+
+/// Inbound pairing requests waiting for a decision.
+async fn pending_pairings(
+    State(state): State<ApiState>,
+) -> Json<Vec<crate::pairing_queue::PendingPairing>> {
+    Json(state.pairings.pending())
+}
+
+/// Accept or deny a waiting request. 404 when nothing is waiting for that
+/// peer — usually because the handshake already timed out.
+async fn respond_pairing(
+    State(state): State<ApiState>,
+    Json(req): Json<RespondPairingRequest>,
+) -> Response {
+    if state.pairings.resolve(&req.node_id, req.accept) {
+        state.events.emit(UiEvent::Peers);
+        StatusCode::OK.into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            "no pairing request is waiting for that device; it may have timed out",
+        )
+            .into_response()
+    }
+}
+
 async fn send_payload(
     State(state): State<ApiState>,
     Json(req): Json<SendPayloadRequest>,
@@ -628,6 +667,15 @@ mod tests {
                 "UI_CONTRACT.md lists `{command}` but no route serves it"
             );
         }
+    }
+
+    #[test]
+    fn pairing_routes_are_registered() {
+        let routes = ui_routes();
+        assert!(routes.contains(&"pending_pairings"));
+        assert!(routes.contains(&"respond_pairing"));
+        // respond_consent is still a stub; do not let this test paper over it.
+        assert!(routes.contains(&"respond_consent"));
     }
 
     #[test]

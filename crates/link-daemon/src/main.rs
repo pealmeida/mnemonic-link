@@ -168,9 +168,11 @@ async fn main() -> Result<()> {
             }
         }));
     }
+    let pairings = link_daemon::pairing_queue::PairingQueue::new();
     let api_state = api::ApiState::new(
         node.clone(),
         providers,
+        pairings.clone(),
         vault_status,
         args.api_port,
         args.alias.clone(),
@@ -201,6 +203,7 @@ async fn main() -> Result<()> {
     });
     let pair_node = node.clone();
     let pair_alias = args.alias;
+    let pair_queue = pairings.clone();
     let insecure_auto_accept_pairing = args.insecure_auto_accept_pairing;
     let pair_events = ui_events.clone();
     let pairing_task = tokio::spawn(async move {
@@ -209,8 +212,38 @@ async fn main() -> Result<()> {
             .inbound_pairing()
             .expect("pairing receiver is only taken by the daemon");
         while let Some(request) = inbound.recv().await {
-            match link_core::pairing::respond(&pair_node, request, &pair_alias, |_, _| async move {
-                insecure_auto_accept_pairing
+            let queue = pair_queue.clone();
+            let requested_at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let node_id = request.node_id.clone();
+            match link_core::pairing::respond(&pair_node, request, &pair_alias, {
+                let node_id = node_id.clone();
+                move |fingerprint, alias| async move {
+                    if insecure_auto_accept_pairing {
+                        tracing::warn!(
+                            peer = %node_id,
+                            "INSECURE DEMO MODE: accepting pairing without confirmation"
+                        );
+                        return true;
+                    }
+                    tracing::info!(
+                        peer = %node_id,
+                        %fingerprint,
+                        "pairing request waiting for confirmation — \
+                         compare this fingerprint on the other device, then run \
+                         `link pairing accept <node-id>`"
+                    );
+                    queue
+                        .request(link_daemon::pairing_queue::PendingPairing {
+                            node_id,
+                            fingerprint,
+                            alias,
+                            requested_at,
+                        })
+                        .await
+                }
             })
             .await
             {
@@ -252,6 +285,7 @@ async fn main() -> Result<()> {
     }
     sync_task.abort();
     let _ = sync_task.await;
+    pairings.cancel_all();
     pairing_task.abort();
     let _ = pairing_task.await;
     transfer_task.abort();
