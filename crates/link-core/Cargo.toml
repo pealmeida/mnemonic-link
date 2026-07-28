@@ -19,3 +19,5 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 directories = { workspace = true }
 rand = { workspace = true }
+rusqlite = { workspace = true }
+uuid = { workspace = true }

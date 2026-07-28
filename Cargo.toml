@@ -37,6 +37,14 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 directories = "6"
 rand = "0.8"
 
+# -- Catalog persistence (ADR-7: SQLite from day one) --
+# `bundled` compiles SQLite from source, so there is no system libsqlite3
+# dependency on any target — including the M4 mobile builds.
+rusqlite = { version = "0.40", features = ["bundled"] }
+
+# -- Localhost agent API (M1: /v1/context/push; M3: the rest) --
+axum = "0.8"
+
 # -- CLI --
 clap = { version = "4", features = ["derive"] }
 
