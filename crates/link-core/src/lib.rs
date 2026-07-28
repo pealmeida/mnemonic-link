@@ -12,6 +12,7 @@
 pub mod discovery;
 pub mod identity;
 pub mod iroh_adapter;
+pub mod pairing;
 pub mod transport;
 pub mod trust;
 
@@ -21,6 +22,10 @@ use anyhow::{Context, Result};
 
 /// Application-Layer Protocol Negotiation ids for MneLINK streams.
 pub mod alpn {
+    /// Mutual pairing handshake. The only ALPN accepted from an untrusted
+    /// peer -- see `pairing.rs`.
+    pub const PAIR: &[u8] = b"mnelink/pair/1";
+
     /// MDCE catalog sync (vector-clock summary + delta exchange). M2.
     pub const SYNC: &[u8] = b"mnelink/sync/1";
     // Blob transfer uses iroh-blobs' own ALPN; no custom id needed.
