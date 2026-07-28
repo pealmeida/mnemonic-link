@@ -115,7 +115,11 @@ impl MeshTransport for IrohMesh {
             .await
             .context("connecting to peer")?;
         let (send, recv) = conn.open_bi().await.context("opening bi-stream")?;
-        Ok(Box::new(IrohStream { send, recv }))
+        Ok(Box::new(IrohStream {
+            send,
+            recv,
+            _conn: Some(conn),
+        }))
     }
 
     async fn open_pairing(&self, node_id: &str) -> Result<Box<dyn MeshStream>> {
@@ -126,7 +130,11 @@ impl MeshTransport for IrohMesh {
             .await
             .context("connecting to peer for pairing")?;
         let (send, recv) = conn.open_bi().await.context("opening pairing bi-stream")?;
-        Ok(Box::new(IrohStream { send, recv }))
+        Ok(Box::new(IrohStream {
+            send,
+            recv,
+            _conn: Some(conn),
+        }))
     }
 
     fn inbound_pairing(&self) -> Option<mpsc::Receiver<InboundPairing>> {
@@ -182,7 +190,11 @@ fn spawn_accept_loop(
                     };
                     let inbound = InboundPairing {
                         node_id: remote.clone(),
-                        stream: Box::new(IrohStream { send, recv }),
+                        stream: Box::new(IrohStream {
+                            send,
+                            recv,
+                            _conn: Some(conn),
+                        }),
                     };
                     // try_send, not send: if the queue is full we drop the
                     // request rather than let an unpaired peer make us block.
@@ -274,6 +286,7 @@ impl Discovery for MeshDiscovery {
 struct IrohStream {
     send: iroh::endpoint::SendStream,
     recv: iroh::endpoint::RecvStream,
+    _conn: Option<iroh::endpoint::Connection>,
 }
 
 #[async_trait]

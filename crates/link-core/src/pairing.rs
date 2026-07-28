@@ -60,17 +60,26 @@ pub async fn initiate(
         .await?;
 
     let Some(bytes) = stream.recv().await? else {
+        let _ = stream.finish().await;
         anyhow::bail!("peer closed the pairing stream without answering");
     };
     match decode(&bytes)? {
         PairMessage::Accept { node_id, alias } => {
             if node_id != target {
+                let _ = stream.finish().await;
                 anyhow::bail!("peer answered with a different NodeId than we dialed");
             }
+            stream.finish().await?;
             Ok(Some(node.trust.add(node_id, alias)?))
         }
-        PairMessage::Reject => Ok(None),
-        PairMessage::Hello { .. } => anyhow::bail!("peer replied Hello to a Hello"),
+        PairMessage::Reject => {
+            stream.finish().await?;
+            Ok(None)
+        }
+        PairMessage::Hello { .. } => {
+            let _ = stream.finish().await;
+            anyhow::bail!("peer replied Hello to a Hello");
+        }
     }
 }
 
@@ -88,6 +97,7 @@ pub async fn respond(
     } = inbound;
 
     let Some(bytes) = stream.recv().await? else {
+        let _ = stream.finish().await;
         anyhow::bail!("pairing stream closed before Hello");
     };
     let PairMessage::Hello {
@@ -95,18 +105,21 @@ pub async fn respond(
         alias: peer_alias,
     } = decode(&bytes)?
     else {
+        let _ = stream.finish().await;
         anyhow::bail!("expected Hello as the first pairing message");
     };
 
     // The authenticated identity is the QUIC remote id, never the claim in
     // the payload. A mismatch means the peer is lying about who it is.
     if claimed != node_id {
+        let _ = stream.finish().await;
         anyhow::bail!("pairing Hello claimed a NodeId that is not the connection's");
     }
 
     let fingerprint = fingerprint_of_str(&node_id)?;
     if !confirm(&fingerprint, &peer_alias) {
         stream.send(&encode(&PairMessage::Reject)).await?;
+        stream.finish().await?;
         return Ok(None);
     }
 
@@ -117,6 +130,7 @@ pub async fn respond(
             alias: alias.to_string(),
         }))
         .await?;
+    stream.finish().await?;
     Ok(Some(peer))
 }
 
