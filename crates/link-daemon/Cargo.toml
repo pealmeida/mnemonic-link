@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+name = "link_daemon"
+path = "src/lib.rs"
+
 [[bin]]
 name = "link-daemon"
 path = "src/main.rs"
@@ -19,3 +23,6 @@ tracing-subscriber = { workspace = true }
 axum = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+[dev-dependencies]
+tower = "0.5.3"

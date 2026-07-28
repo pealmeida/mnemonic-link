@@ -7,10 +7,6 @@
 //!     Axum server on 127.0.0.1:9482 (provider registration,
 //!     /v1/context/*, /v1/blobs/*, WebSocket broadcast)
 
-mod api;
-mod events;
-mod views;
-
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -19,6 +15,7 @@ use link_core::discovery::DiscoveryEvent;
 use link_core::tailnet::sweep::SweepOutcome;
 use link_core::transport::MeshTransport;
 use link_core::{Config, LinkNode};
+use link_daemon::{api, events};
 use link_types::{DiscoverySource, PeerInfo};
 
 struct DaemonArgs {
@@ -228,7 +225,7 @@ async fn main() -> Result<()> {
             ev = events.recv() => if let Ok(DiscoveryEvent::Seen(p)) = ev {
                 let trusted = node.trust.is_trusted(&p.node_id);
                 tracing::info!(peer = %p.node_id, trusted, "peer on LAN");
-                ui_events.emit(crate::events::UiEvent::Peers);
+                ui_events.emit(events::UiEvent::Peers);
             },
             api = &mut api_task => {
                 api_finished = true;

@@ -3140,9 +3140,11 @@ dependencies = [
  "axum",
  "link-core",
  "link-types",
+ "link-vault",
  "serde",
  "serde_json",
  "tokio",
+ "tower",
  "tracing",
  "tracing-subscriber",
 ]
