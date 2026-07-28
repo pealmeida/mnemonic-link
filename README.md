@@ -23,9 +23,32 @@ enforces those labels mechanically as the transport. See
 
 ## Status
 
-Milestone **M0** scaffold: identity, trust store, mDNS discovery, and the
-trust-gated iroh endpoint, exercisable through `link-cli`. See
-[`docs/ROADMAP.md`](docs/ROADMAP.md) for M0→M4.
+v0.1 has a headless daemon, loopback UI bridge, mutual mesh pairing, file
+transfer, and MDCE catalog sync. See [`docs/ROADMAP.md`](docs/ROADMAP.md) for
+the longer M0→M4 plan.
+
+## Try v0.1 locally
+
+On macOS (with Rust stable installed), run:
+
+```bash
+./scripts/demo.sh
+```
+
+It builds offline, starts two isolated local nodes, and prints the UI URL,
+both fingerprints, and copy-paste commands to pair, send a file, and push
+context. Open `http://127.0.0.1:9482/`; the UI shows Node A's real identity
+and catalog. The first run can trigger the macOS firewall prompt for local
+mesh traffic — allow it. Ctrl-C stops both nodes and removes the temporary
+demo data.
+
+Today, pairing, daemon-to-daemon text/file transfer, and safe catalog context
+sync work. Provider registration, consent/grant flows, browser-file upload,
+transfer progress/resume, and Tauri/mobile shells are not in v0.1. The UI is
+fully local and has no network assets or browser-persisted state. ADR-9 records
+a known upstream iroh-blobs issue: shutdown can intermittently hang; the demo
+script force-stops a hung process after five seconds, so that rare exit delay
+is not a new application failure.
 
 ## Try the UI right now (mock mode)
 

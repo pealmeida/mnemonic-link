@@ -19,6 +19,10 @@ impl Events {
     }
 }
 
+// Grants and consent are reserved contract events for M3-full. Keeping their
+// wire shapes here prevents the UI contract from drifting while no producer
+// exists in this MVP.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize)]
 pub enum UiEvent {
     Peers,
@@ -83,7 +87,9 @@ pub async fn next_frame(events: Events, wait: std::time::Duration) -> Option<Str
     let mut receiver = events.subscribe();
     match tokio::time::timeout(wait, receiver.recv()).await {
         Ok(Ok(event)) => Some(event.frame()),
-        Ok(Err(broadcast::error::RecvError::Lagged(_))) | Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => None,
+        Ok(Err(broadcast::error::RecvError::Lagged(_)))
+        | Ok(Err(broadcast::error::RecvError::Closed))
+        | Err(_) => None,
     }
 }
 
@@ -96,7 +102,10 @@ mod tests {
         let events = Events::new();
         let mut receiver = events.subscribe();
         events.emit(UiEvent::Catalog);
-        assert_eq!(receiver.recv().await.unwrap().frame(), r#"{"event":"link://catalog"}"#);
+        assert_eq!(
+            receiver.recv().await.unwrap().frame(),
+            r#"{"event":"link://catalog"}"#
+        );
     }
 
     #[test]

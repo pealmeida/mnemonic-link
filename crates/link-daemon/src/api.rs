@@ -13,22 +13,26 @@ use link_core::LinkNode;
 use link_types::{MdceEntry, Visibility};
 use serde::{Deserialize, Serialize};
 
-use crate::views::{to_view, MdceEntryView};
 use crate::events::{self, Events, UiEvent};
+use crate::views::{to_view, MdceEntryView};
 
 #[derive(Clone)]
 pub struct ApiState {
     pub node: Arc<LinkNode>,
     pub events: Events,
     settings: Arc<Mutex<Settings>>,
+    api_url: String,
+    alias: String,
 }
 
 impl ApiState {
-    pub fn new(node: Arc<LinkNode>) -> Self {
+    pub fn new(node: Arc<LinkNode>, api_port: u16, alias: String) -> Self {
         Self {
             node,
             events: Events::new(),
             settings: Arc::new(Mutex::new(Settings::default())),
+            api_url: format!("http://127.0.0.1:{api_port}"),
+            alias,
         }
     }
 }
@@ -72,13 +76,26 @@ struct SetSettingRequest {
 struct PairRequest {
     #[serde(rename = "nodeId")]
     node_id: String,
-    alias: String,
+    #[serde(rename = "alias")]
+    _alias: String,
 }
 
 #[derive(Deserialize)]
 struct UnpairRequest {
     #[serde(rename = "nodeId")]
     node_id: String,
+}
+
+#[derive(Deserialize)]
+struct SendPayloadRequest {
+    payload: TextPayload,
+    targets: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct TextPayload {
+    name: String,
+    text: String,
 }
 
 #[derive(Serialize)]
@@ -88,7 +105,7 @@ struct IdentityView {
     alias: String,
     kind: &'static str,
     data_dir: String,
-    api: &'static str,
+    api: String,
     version: &'static str,
 }
 
@@ -134,6 +151,7 @@ fn scope_is_pushable(scope: &str) -> bool {
 pub fn router(state: ApiState) -> axum::Router {
     use axum::routing::{get, post};
 
+    debug_assert_eq!(ui_routes().len(), 13, "every UI command must be routed");
     axum::Router::new()
         .route("/", axum::routing::get(serve_ui))
         .route("/v1/context/push", post(push_context))
@@ -148,7 +166,7 @@ pub fn router(state: ApiState) -> axum::Router {
         .route("/v1/ui/pair_device", post(pair_device))
         .route("/v1/ui/unpair_device", post(unpair_device))
         .route("/v1/ui/revoke_grant", post(not_implemented))
-        .route("/v1/ui/send_payload", post(not_implemented))
+        .route("/v1/ui/send_payload", post(send_payload))
         .route("/v1/ui/push_context", post(push_context))
         .route("/v1/ui/respond_consent", post(not_implemented))
         .with_state(state)
@@ -158,10 +176,10 @@ async fn serve_ui() -> Html<&'static str> {
     Html(include_str!("../../../link-ui/index.html"))
 }
 
-pub async fn serve(state: ApiState) -> Result<()> {
+pub async fn serve(state: ApiState, api_port: u16) -> Result<()> {
     // Loopback ONLY. Never 0.0.0.0: this API is a local trust boundary.
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 9482)).await?;
-    tracing::info!("agent API listening on http://127.0.0.1:9482");
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", api_port)).await?;
+    tracing::info!(%api_port, "agent API listening on loopback");
     axum::serve(listener, router(state)).await?;
     Ok(())
 }
@@ -174,6 +192,7 @@ async fn push_context(State(state): State<ApiState>, Json(req): Json<PushRequest
     match push_context_inner(&state.node, req).await {
         Ok(entry) => {
             state.events.emit(UiEvent::Catalog);
+            tokio::spawn(sync_trusted_peers(state.node.clone(), state.events.clone()));
             (StatusCode::OK, Json(entry)).into_response()
         }
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
@@ -182,7 +201,12 @@ async fn push_context(State(state): State<ApiState>, Json(req): Json<PushRequest
 
 async fn next_event(State(state): State<ApiState>) -> Response {
     match events::next_frame(state.events, std::time::Duration::from_secs(20)).await {
-        Some(frame) => (StatusCode::OK, [("content-type", "application/json")], frame).into_response(),
+        Some(frame) => (
+            StatusCode::OK,
+            [("content-type", "application/json")],
+            frame,
+        )
+            .into_response(),
         None => StatusCode::NO_CONTENT.into_response(),
     }
 }
@@ -191,10 +215,10 @@ async fn get_identity(State(state): State<ApiState>) -> Json<IdentityView> {
     Json(IdentityView {
         node_id: state.node.identity.node_id_string(),
         fingerprint: state.node.identity.fingerprint(),
-        alias: "This device".to_string(),
+        alias: state.alias,
         kind: "desktop",
         data_dir: state.node.config.data_dir.display().to_string(),
-        api: "http://127.0.0.1:9482",
+        api: state.api_url,
         version: env!("CARGO_PKG_VERSION"),
     })
 }
@@ -216,11 +240,7 @@ async fn list_peers(State(state): State<ApiState>) -> Json<Vec<PeerView>> {
         .into_iter()
         .map(|peer| (peer.node_id.clone(), peer))
         .collect();
-    let mut ids: Vec<_> = trusted
-        .keys()
-        .chain(discovered.keys())
-        .cloned()
-        .collect();
+    let mut ids: Vec<_> = trusted.keys().chain(discovered.keys()).cloned().collect();
     ids.sort();
     ids.dedup();
 
@@ -302,25 +322,94 @@ async fn pair_device(
     State(state): State<ApiState>,
     Json(req): Json<PairRequest>,
 ) -> Result<Json<link_types::TrustedPeer>, Response> {
-    let peer = link_core::pairing::initiate(&state.node, &req.node_id, &req.alias, |_| true)
+    let peer = link_core::pairing::initiate(&state.node, &req.node_id, &state.alias, |_| true)
         .await
         .map_err(internal_error)?
         .ok_or_else(|| StatusCode::CONFLICT.into_response())?;
     state.events.emit(UiEvent::Peers);
+    tokio::spawn(sync_trusted_peers(state.node.clone(), state.events.clone()));
     Ok(Json(peer))
+}
+
+async fn send_payload(
+    State(state): State<ApiState>,
+    Json(req): Json<SendPayloadRequest>,
+) -> Result<Json<String>, Response> {
+    if !is_plain_file_name(&req.payload.name) || req.targets.is_empty() {
+        return Err(StatusCode::BAD_REQUEST.into_response());
+    }
+    let path = temp_payload_path(&state.node, &req.payload.name).map_err(internal_error)?;
+    tokio::fs::write(&path, req.payload.text.as_bytes())
+        .await
+        .map_err(|err| internal_error(err.into()))?;
+
+    let result = async {
+        let mut transfer_id = None;
+        for target in req.targets {
+            let id = link_core::transfer::send_file(&state.node, &target, &path).await?;
+            state.events.emit(UiEvent::Transfer {
+                id: id.clone(),
+                node_id: target,
+                percent: 100,
+                rate_bps: 0,
+            });
+            transfer_id = Some(id);
+        }
+        transfer_id.context("no transfer target supplied")
+    }
+    .await;
+    let _ = tokio::fs::remove_file(&path).await;
+    if let Some(parent) = path.parent() {
+        let _ = tokio::fs::remove_dir(parent).await;
+    }
+    Ok(Json(result.map_err(internal_error)?))
 }
 
 async fn unpair_device(
     State(state): State<ApiState>,
     Json(req): Json<UnpairRequest>,
 ) -> Result<StatusCode, Response> {
-    state.node.trust.remove(&req.node_id).map_err(internal_error)?;
+    state
+        .node
+        .trust
+        .remove(&req.node_id)
+        .map_err(internal_error)?;
     state.events.emit(UiEvent::Peers);
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn not_implemented() -> StatusCode {
     StatusCode::NOT_IMPLEMENTED
+}
+
+fn is_plain_file_name(name: &str) -> bool {
+    if name.is_empty() || name.contains("..") {
+        return false;
+    }
+    let mut components = std::path::Path::new(name).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
+}
+
+fn temp_payload_path(node: &LinkNode, name: &str) -> Result<std::path::PathBuf> {
+    let dir = node
+        .config
+        .data_dir
+        .join("agent-api-tmp")
+        .join(format!("payload-{}", unix_now()?));
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir.join(name))
+}
+
+pub async fn sync_trusted_peers(node: Arc<LinkNode>, events: Events) {
+    for peer in node.trust.list() {
+        match link_core::sync::initiate(&node, &peer.node_id).await {
+            Ok(_) => events.emit(UiEvent::Catalog),
+            Err(err) => tracing::debug!(peer = %peer.node_id, error = ?err, "catalog sync skipped"),
+        }
+    }
 }
 
 fn internal_error(err: anyhow::Error) -> Response {

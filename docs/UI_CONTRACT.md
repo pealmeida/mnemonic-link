@@ -26,7 +26,7 @@ at `http://127.0.0.1:9482/`.
 | `pair_device` | `{ nodeId, alias }` | `POST /v1/ui/pair_device` | the paired peer |
 | `unpair_device` | `{ nodeId }` | `POST /v1/ui/unpair_device` | — |
 | `revoke_grant` | `{ fingerprint, scope }` | `POST /v1/ui/revoke_grant` | `501` until M3-full |
-| `send_payload` | `{ payload, targets: [node_id] }` | `POST /v1/ui/send_payload` | `501`; browser-file upload is not in v0.1 |
+| `send_payload` | `{ payload: { name, text }, targets: [node_id] }` | `POST /v1/ui/send_payload` | transfer id; browser-file upload is not in v0.1 |
 | `push_context` | `{ scope, key, text }` | `POST /v1/ui/push_context` | — |
 | `respond_consent` | `{ requestId, decision }` | `POST /v1/ui/respond_consent` | `501` until M3-full |
 

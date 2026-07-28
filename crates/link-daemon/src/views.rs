@@ -91,14 +91,14 @@ mod tests {
         let mut aliases = HashMap::new();
         aliases.insert("node-xyz".to_string(), "Workstation GPU".to_string());
         let raw = entry("receipts.csv", "b3_AAAA", None);
-        let view = to_view(&raw, &aliases, &[raw.clone()]);
+        let view = to_view(&raw, &aliases, std::slice::from_ref(&raw));
         assert_eq!(view.origin, "Workstation GPU");
     }
 
     #[test]
     fn an_unknown_origin_falls_back_to_a_fingerprint_not_a_raw_id() {
         let raw = entry("receipts.csv", "b3_AAAA", None);
-        let view = to_view(&raw, &HashMap::new(), &[raw.clone()]);
+        let view = to_view(&raw, &HashMap::new(), std::slice::from_ref(&raw));
         assert_ne!(view.origin, "node-xyz", "must not surface the raw NodeId");
     }
 
@@ -115,7 +115,7 @@ mod tests {
     #[test]
     fn an_entry_with_no_derivative_has_no_twin() {
         let raw = entry("plain.txt", "b3_CCCC", None);
-        assert!(to_view(&raw, &HashMap::new(), &[raw.clone()])
+        assert!(to_view(&raw, &HashMap::new(), std::slice::from_ref(&raw))
             .safe_twin
             .is_none());
     }

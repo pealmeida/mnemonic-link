@@ -11,12 +11,57 @@ mod api;
 mod events;
 mod views;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use link_core::discovery::DiscoveryEvent;
 use link_core::transport::MeshTransport;
 use link_core::{Config, LinkNode};
+
+struct DaemonArgs {
+    data_dir: Option<PathBuf>,
+    api_port: u16,
+    alias: String,
+    auto_accept_pairing: bool,
+}
+
+fn parse_args() -> Result<DaemonArgs> {
+    let mut args = std::env::args().skip(1);
+    let mut data_dir = None;
+    let mut api_port = 9482;
+    let mut alias = "This device".to_string();
+    let mut auto_accept_pairing = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--data-dir" => {
+                data_dir = Some(PathBuf::from(
+                    args.next().context("--data-dir needs a path")?,
+                ))
+            }
+            "--api-port" => {
+                api_port = args
+                    .next()
+                    .context("--api-port needs a port")?
+                    .parse()
+                    .context("--api-port must be a valid u16")?;
+            }
+            "--alias" => alias = args.next().context("--alias needs a name")?,
+            "--auto-accept-pairing" => auto_accept_pairing = true,
+            "--help" | "-h" => {
+                println!("Usage: link-daemon [--data-dir PATH] [--api-port PORT] [--alias NAME] [--auto-accept-pairing]");
+                std::process::exit(0);
+            }
+            _ => anyhow::bail!("unknown argument `{arg}`; use --help"),
+        }
+    }
+    Ok(DaemonArgs {
+        data_dir,
+        api_port,
+        alias,
+        auto_accept_pairing,
+    })
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -27,13 +72,20 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let node = Arc::new(LinkNode::start(Config::default_dirs()?).await?);
+    let args = parse_args()?;
+    let config = args
+        .data_dir
+        .map(Config::at)
+        .unwrap_or(Config::default_dirs()?);
+    let node = Arc::new(LinkNode::start(config).await?);
     tracing::info!(
         fingerprint = %node.identity.fingerprint(),
         "daemon up — pair this device using the id above"
     );
 
-    let mut api_task = tokio::spawn(api::serve(api::ApiState::new(node.clone())));
+    let api_state = api::ApiState::new(node.clone(), args.api_port, args.alias.clone());
+    let ui_events = api_state.events.clone();
+    let mut api_task = tokio::spawn(api::serve(api_state, args.api_port));
     let sync_node = node.clone();
     let sync_task = tokio::spawn(async move {
         let mut inbound = sync_node
@@ -46,6 +98,34 @@ async fn main() -> Result<()> {
             }
         }
     });
+    let pair_node = node.clone();
+    let pair_alias = args.alias;
+    let auto_accept_pairing = args.auto_accept_pairing;
+    let pair_events = ui_events.clone();
+    let pairing_task = tokio::spawn(async move {
+        let mut inbound = pair_node
+            .mesh
+            .inbound_pairing()
+            .expect("pairing receiver is only taken by the daemon");
+        while let Some(request) = inbound.recv().await {
+            match link_core::pairing::respond(&pair_node, request, &pair_alias, |_, _| {
+                auto_accept_pairing
+            })
+            .await
+            {
+                Ok(Some(_)) => pair_events.emit(events::UiEvent::Peers),
+                Ok(None) => {}
+                Err(err) => tracing::warn!(error = ?err, "inbound pairing failed"),
+            }
+        }
+    });
+    let receive_node = node.clone();
+    let receive_dir = node.config.data_dir.join("received");
+    let transfer_task = tokio::spawn(async move {
+        if let Err(err) = link_core::transfer::accept_offers(&receive_node, &receive_dir).await {
+            tracing::warn!(error = ?err, "inbound file transfer failed");
+        }
+    });
     let mut api_finished = false;
     let mut events = node.mesh.discovery().subscribe();
     loop {
@@ -54,6 +134,7 @@ async fn main() -> Result<()> {
             ev = events.recv() => if let Ok(DiscoveryEvent::Seen(p)) = ev {
                 let trusted = node.trust.is_trusted(&p.node_id);
                 tracing::info!(peer = %p.node_id, trusted, "peer on LAN");
+                ui_events.emit(crate::events::UiEvent::Peers);
             },
             api = &mut api_task => {
                 api_finished = true;
@@ -70,6 +151,10 @@ async fn main() -> Result<()> {
     }
     sync_task.abort();
     let _ = sync_task.await;
+    pairing_task.abort();
+    let _ = pairing_task.await;
+    transfer_task.abort();
+    let _ = transfer_task.await;
     let node = Arc::try_unwrap(node).map_err(|_| anyhow::anyhow!("daemon still has node refs"))?;
     node.shutdown().await
 }
