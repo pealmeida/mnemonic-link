@@ -3156,6 +3156,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "link-vault"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "link-core",
+ "link-types",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "walkdir",
+]
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

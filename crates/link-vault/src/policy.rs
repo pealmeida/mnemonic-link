@@ -71,7 +71,12 @@ impl VaultConfig {
 
 /// Prefix match on a path boundary, so `Work` does not cover `Workshop`.
 fn covers(prefix: &str, dir: &str) -> bool {
-    dir == prefix
+    // An empty prefix is the vault root, which covers everything. Without
+    // this, "share my whole vault" would classify only top-level notes and
+    // silently leave every subfolder unclassified — failing closed, but in a
+    // way that reads as the connector being broken.
+    prefix.is_empty()
+        || dir == prefix
         || dir
             .strip_prefix(prefix)
             .is_some_and(|rest| rest.starts_with('/'))
@@ -132,6 +137,25 @@ mod tests {
     fn a_prefix_must_match_on_a_path_boundary() {
         // "Workshop" is not inside "Work".
         assert_eq!(config().ceiling_for("Workshop"), None);
+    }
+
+    /// Classifying the vault root must cover the whole vault, not just the
+    /// notes sitting loose at the top level.
+    #[test]
+    fn a_root_policy_covers_every_subfolder() {
+        let c = VaultConfig {
+            name: "personal".into(),
+            path: PathBuf::from("/vault"),
+            folders: vec![
+                FolderPolicy { prefix: String::new(), visibility: Visibility::MeshLocked },
+                FolderPolicy { prefix: "Work".into(), visibility: Visibility::Safe },
+            ],
+        };
+        assert_eq!(c.ceiling_for(""), Some(Visibility::MeshLocked));
+        assert_eq!(c.ceiling_for("Anything"), Some(Visibility::MeshLocked));
+        assert_eq!(c.ceiling_for("Deeply/Nested/Folder"), Some(Visibility::MeshLocked));
+        // A more specific policy still wins over the root.
+        assert_eq!(c.ceiling_for("Work/Projects"), Some(Visibility::Safe));
     }
 
     #[test]
