@@ -19,10 +19,13 @@
 - **The beacon serves identity and nothing else.** No catalog, no blobs, no settings.
 - **Trust is unchanged.** Do not modify `trust.rs`, `pairing.rs`, or `sync/filter.rs`.
 - **Beacon port:** TCP `9485`. **Sweep interval:** 30 s. **Status timeout:** 5 s. **Beacon fetch timeout:** 2 s. **Fetch concurrency:** 8. **Misses before retract:** 3.
-- **Definition of done for every task** — all three must pass:
+- **Definition of done for every task** — all four must pass:
   1. `cargo clippy --workspace --all-targets --offline -- -D warnings` — clean.
   2. `cargo test --workspace --offline --lib` — green.
-  3. `cargo test --workspace --offline --no-run` — compiles.
+  3. `cargo test --workspace --offline --bins` — green. **Do not skip this.**
+     `link-daemon` is a binary crate, so `--lib` silently runs none of its
+     tests; Task 7's test is invisible without this line.
+  4. `cargo test --workspace --offline --no-run` — compiles.
 - Commit after every task, with the message given in the task's final step.
 
 ---
@@ -2405,22 +2408,104 @@ async fn a_discovered_but_unpaired_peer_is_still_refused() {
 
 If `common::spawn_node` has a different name or signature, adapt to it — do not change the harness.
 
-- [ ] **Step 3: Run the test**
+- [ ] **Step 3: Add the disable-clears-the-device-list test**
+
+`SweepState::retract_all` returns the peers it withdrew and
+`TailnetBridge::disable` emits an `Expired` for each, so turning the bridge
+off does not leave unreachable devices on screen. That plumbing is not unit
+tested — a bridge-level test would need both our beacon and a fixture peer's
+on the fixed port 9485. Cover it here instead:
+
+```rust
+/// Disabling the bridge must clear the device list, not just stop dialling.
+/// A device left on screen after its address is withdrawn invites a click
+/// that can only fail.
+#[tokio::test]
+async fn disabling_the_bridge_expires_its_peers() {
+    use std::sync::Mutex;
+    let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let expired: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let node_b = common::spawn_node("node-b").await;
+    let b_id = node_b.identity.node_id_string();
+    let b_port = node_b.mesh.bound_quic_port().unwrap();
+
+    // Stand a peer beacon up on the port the bridge will actually query.
+    let beacon = link_core::tailnet::beacon::Beacon::bind(
+        format!("127.0.0.1:{}", link_core::tailnet::beacon::BEACON_PORT)
+            .parse()
+            .unwrap(),
+        link_core::tailnet::beacon::BeaconIdentity {
+            endpoint_id: b_id.clone(),
+            alias: "node-b".into(),
+            fingerprint: node_b.identity.fingerprint(),
+            quic_addrs: vec![format!("127.0.0.1:{b_port}")],
+        },
+    )
+    .await
+    .expect("port 9485 must be free for this test");
+
+    let bridge = Arc::new(link_core::tailnet::TailnetBridge::new(
+        Arc::new(FixtureTailnet { peer_ip: "127.0.0.1".parse().unwrap() }),
+        Arc::new(CapturingSink::default()),
+        link_core::tailnet::beacon::BeaconIdentity {
+            endpoint_id: "self".into(),
+            alias: "node-a".into(),
+            fingerprint: "0000-0000-0000".into(),
+            quic_addrs: vec!["127.0.0.1:1".into()],
+        },
+    ));
+    let (s, e) = (seen.clone(), expired.clone());
+    bridge
+        .on_outcome(Arc::new(move |outcome| match outcome {
+            SweepOutcome::Seen(id, _) => s.lock().unwrap().push(id.endpoint_id),
+            SweepOutcome::Expired(id) => e.lock().unwrap().push(id),
+        }))
+        .await;
+
+    // `enable` binds our own beacon on 9485 too, which the peer beacon
+    // already holds; the bridge tolerates that and still sweeps.
+    let _ = bridge.enable().await;
+    for _ in 0..50 {
+        if !seen.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(seen.lock().unwrap().as_slice(), [b_id.clone()], "peer discovered");
+
+    bridge.disable().await;
+    assert_eq!(
+        expired.lock().unwrap().as_slice(),
+        [b_id],
+        "disabling must expire the peer, not merely stop dialling it"
+    );
+
+    drop(beacon);
+    node_b.shutdown().await.unwrap();
+}
+```
+
+This test needs TCP port 9485. If it is occupied, the test fails loudly at
+`Beacon::bind` rather than silently passing — which is the correct outcome.
+
+- [ ] **Step 4: Run the tests**
 
 Run: `cargo test -p link-core --offline --test m5_tailnet -- --test-threads=1`
-Expected: PASS, 2 tests.
+Expected: PASS, 3 tests.
 
 If a run hangs at teardown, check for `RtWrapper::drop` in a process sample before diagnosing it as a bridge bug — that is ADR-9, a known upstream iroh-blobs issue, not something to fix here.
 
-- [ ] **Step 4: Run the full gate**
+- [ ] **Step 5: Run the full gate**
 
 ```bash
 cargo clippy --workspace --all-targets --offline -- -D warnings
 cargo test --workspace --offline --lib
+cargo test --workspace --offline --bins
 cargo test --workspace --offline --no-run
 ```
 
-- [ ] **Step 5: Commit**
+- [ ] **Step 6: Commit**
 
 ```bash
 git add crates/link-core/tests/m5_tailnet.rs
