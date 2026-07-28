@@ -15,7 +15,8 @@ repository = "https://github.com/pealmeida/mnemonic-link"
 
 [workspace.dependencies]
 # -- Pinned P2P stack (see docs/DECISIONS.md ADR-5) --
-iroh = { version = "=1.0.3", features = ["discovery-local-network"] }
+iroh = "=1.0.3"
+iroh-mdns-address-lookup = "=0.4.0"
 iroh-blobs = "=0.103.0"
 
 # -- Async runtime & utilities --

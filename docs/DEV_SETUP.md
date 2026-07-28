@@ -6,13 +6,16 @@
 - `cargo build` at the workspace root builds everything.
 - `cargo test -p link-types -p link-core` runs the schema + core tests.
 
-First build note: the workspace pins `iroh = 1.0.3` / `iroh-blobs =
-0.103.0`. The adapter (`link-core/src/iroh_adapter.rs`) and key
-generation (`identity.rs::generate_secret`) are written against that API
-line; if either fails to compile, fix it **in those files only** against
-docs.rs for the pinned versions — call sites elsewhere depend on the
-traits, not on iroh. Grep for `NOTE(M0)` markers: they flag the exact
-version-sensitive lines.
+M0 pins the iroh stack exactly: `iroh = 1.0.3`,
+`iroh-mdns-address-lookup = 0.4.0`, and `iroh-blobs = 0.103.0`.
+`link-core/src/iroh_adapter.rs` absorbs iroh 1.0's discovery to
+address-lookup rename and registers mDNS under the `_mnelink._udp`
+Bonjour service. `identity.rs` uses iroh 1.0's `EndpointId` and
+no-argument `SecretKey::generate()`.
+
+Call sites elsewhere depend on the `Discovery` and `MeshTransport`
+traits, not on iroh directly. Version bumps should still be fixed at the
+adapter boundary unless a milestone explicitly changes the trait surface.
 
 ## Running two nodes locally
 

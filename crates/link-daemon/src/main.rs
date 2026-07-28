@@ -4,8 +4,8 @@
 //! trust-gated endpoint open. Later milestones attach:
 //!   * M2 — MDCE catalog + sync protocol handler (ALPN `mnelink/sync/1`)
 //!   * M3 — MACE bridge: notify watcher on ~/context_exchange/ and the
-//!           Axum server on 127.0.0.1:9482 (provider registration,
-//!           /v1/context/*, /v1/blobs/*, WebSocket broadcast)
+//!     Axum server on 127.0.0.1:9482 (provider registration,
+//!     /v1/context/*, /v1/blobs/*, WebSocket broadcast)
 
 use anyhow::Result;
 use link_core::discovery::DiscoveryEvent;

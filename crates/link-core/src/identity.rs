@@ -1,6 +1,6 @@
 //! Device identity: a persisted Ed25519 keypair.
 //!
-//! The public key **is** the device's NodeId on the mesh. The secret key is
+//! The public key **is** the device's EndpointId on the mesh. The secret key is
 //! written once to `<data_dir>/identity.key` (0600 on unix) and reused on
 //! every start, so a device keeps its identity across restarts — which is
 //! what makes `trusted_peers.json` meaningful.
@@ -8,7 +8,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use iroh::{NodeId, SecretKey};
+use iroh::{EndpointId, SecretKey};
 
 pub struct Identity {
     secret: SecretKey,
@@ -47,11 +47,11 @@ impl Identity {
         &self.secret
     }
 
-    pub fn node_id(&self) -> NodeId {
+    pub fn node_id(&self) -> EndpointId {
         self.secret.public()
     }
 
-    /// Full NodeId in iroh's canonical string form (z-base32).
+    /// Full EndpointId in iroh's canonical string form (z-base32).
     pub fn node_id_string(&self) -> String {
         self.node_id().to_string()
     }
@@ -61,35 +61,29 @@ impl Identity {
     /// band ("does your screen also say `7f8a-92e1-0c4b`?").
     ///
     /// This is a *verification aid*, not a security boundary — the real
-    /// check is the full NodeId exchanged during pairing.
+    /// check is the full EndpointId exchanged during pairing.
     pub fn fingerprint(&self) -> String {
         fingerprint_of(&self.node_id())
     }
 }
 
-/// Fingerprint of a NodeId given in canonical string form. This is the
+/// Fingerprint of an EndpointId given in canonical string form. This is the
 /// helper the CLI and UI use, so they never touch iroh types directly.
 pub fn fingerprint_of_str(node_id: &str) -> Result<String> {
     use std::str::FromStr;
-    let id = NodeId::from_str(node_id).context("invalid NodeId string")?;
+    let id = EndpointId::from_str(node_id).context("invalid EndpointId string")?;
     Ok(fingerprint_of(&id))
 }
 
-/// Format the first 6 bytes of a NodeId as `xxxx-xxxx-xxxx`.
-pub fn fingerprint_of(node_id: &NodeId) -> String {
+/// Format the first 6 bytes of an EndpointId as `xxxx-xxxx-xxxx`.
+pub fn fingerprint_of(node_id: &EndpointId) -> String {
     let bytes = node_id.as_bytes();
     let hex: String = bytes.iter().take(6).map(|b| format!("{b:02x}")).collect();
     format!("{}-{}-{}", &hex[0..4], &hex[4..8], &hex[8..12])
 }
 
-/// The ONE version-sensitive call in this module. iroh's `SecretKey::
-/// generate` signature has flip-flopped across versions between taking an
-/// RNG argument and not. Against the pinned iroh 1.0.3, adjust to
-/// whichever of these compiles (check docs.rs/iroh/1.0.3):
-///   `SecretKey::generate(rand::rngs::OsRng)`   // rng-argument variant
-///   `SecretKey::generate()`                    // no-argument variant
 fn generate_secret() -> SecretKey {
-    SecretKey::generate(rand::rngs::OsRng)
+    SecretKey::generate()
 }
 
 #[cfg(test)]

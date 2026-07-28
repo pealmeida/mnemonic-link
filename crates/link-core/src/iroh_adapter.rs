@@ -1,5 +1,5 @@
 //! The ONLY module in the workspace that may `use iroh::*` beyond the
-//! re-exported `SecretKey`/`NodeId` in `identity`.
+//! re-exported `SecretKey`/`EndpointId` in `identity`.
 //!
 //! Pinned against iroh = 1.0.3 (workspace Cargo.toml). If a version bump
 //! breaks compilation, it breaks *here* and nowhere else — that is the
@@ -12,7 +12,8 @@ use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
-use iroh::{Endpoint, NodeId};
+use iroh::{endpoint::presets, Endpoint, EndpointId};
+use iroh_mdns_address_lookup::{DiscoveryEvent as MdnsDiscoveryEvent, MdnsAddressLookup};
 use link_types::{DiscoverySource, PeerInfo};
 use tokio::sync::{broadcast, RwLock};
 
@@ -24,6 +25,7 @@ use crate::trust::TrustStore;
 /// Live iroh endpoint + discovery state + trust-gated accept loop.
 pub struct IrohMesh {
     endpoint: Endpoint,
+    mdns: MdnsAddressLookup,
     local_node_id: String,
     discovery: MeshDiscovery,
     trust: TrustStore,
@@ -32,29 +34,35 @@ pub struct IrohMesh {
 
 impl IrohMesh {
     pub async fn spawn(identity: &Identity, trust: TrustStore) -> Result<Self> {
-        // Local-network (mDNS/swarm) discovery only — LINK is local-first
-        // and v1 has no internet relay (PRD §6). `discovery_local_network`
-        // requires the `discovery-local-network` cargo feature.
-        let endpoint = Endpoint::builder()
+        // Local-network (mDNS/swarm) discovery only. `presets::Minimal`
+        // avoids the n0 relay/DNS defaults; mDNS is registered below.
+        let endpoint = Endpoint::builder(presets::Minimal)
             .secret_key(identity.secret().clone())
             .alpns(vec![crate::alpn::SYNC.to_vec()])
-            .discovery_local_network()
             .bind()
             .await
             .context("binding iroh endpoint")?;
+        let mdns = MdnsAddressLookup::builder()
+            .service_name("mnelink")
+            .build(endpoint.id())
+            .context("building mDNS address lookup")?;
+        endpoint
+            .address_lookup()
+            .context("getting endpoint address lookup registry")?
+            .add(mdns.clone());
 
         let local_node_id = identity.node_id_string();
         let discovery = MeshDiscovery::new();
 
-        // Feed iroh's discovery stream into our platform-neutral event bus.
-        discovery.spawn_ingest(&endpoint);
+        discovery.spawn_ingest(mdns.clone());
 
-        // Accept loop: drop anything from an untrusted NodeId before the
+        // Accept loop: drop anything from an untrusted EndpointId before the
         // application ever sees it (Zero-Trust LAN, arch doc §5).
         let accept_task = spawn_accept_loop(endpoint.clone(), trust.clone());
 
         Ok(Self {
             endpoint,
+            mdns,
             local_node_id,
             discovery,
             trust,
@@ -63,8 +71,15 @@ impl IrohMesh {
     }
 
     pub async fn shutdown(self) -> Result<()> {
-        self.accept_task.abort();
-        self.endpoint.close().await;
+        let Self {
+            endpoint,
+            mdns,
+            accept_task,
+            ..
+        } = self;
+        accept_task.abort();
+        drop(mdns);
+        endpoint.close().await;
         Ok(())
     }
 }
@@ -81,11 +96,11 @@ impl MeshTransport for IrohMesh {
 
     async fn open(&self, node_id: &str, alpn: &[u8]) -> Result<Box<dyn MeshStream>> {
         // Outbound is also gated: we never dial devices we don't trust,
-        // so a typo'd NodeId can't leak traffic to a stranger.
+        // so a typo'd EndpointId can't leak traffic to a stranger.
         if !self.trust.is_trusted(node_id) {
             bail!("refusing to dial untrusted peer {node_id}; pair it first");
         }
-        let target = NodeId::from_str(node_id).context("invalid NodeId")?;
+        let target = EndpointId::from_str(node_id).context("invalid EndpointId")?;
         let conn = self
             .endpoint
             .connect(target, alpn)
@@ -115,13 +130,7 @@ fn spawn_accept_loop(endpoint: Endpoint, trust: TrustStore) -> tokio::task::Join
                         return;
                     }
                 };
-                let remote = match conn.remote_node_id() {
-                    Ok(id) => id.to_string(),
-                    Err(_) => {
-                        conn.close(0u32.into(), b"unidentified");
-                        return;
-                    }
-                };
+                let remote = conn.remote_id().to_string();
                 if !trust.is_trusted(&remote) {
                     tracing::warn!(peer = %remote, "dropping connection from untrusted peer");
                     conn.close(0u32.into(), b"untrusted");
@@ -129,9 +138,9 @@ fn spawn_accept_loop(endpoint: Endpoint, trust: TrustStore) -> tokio::task::Join
                 }
                 tracing::info!(peer = %remote, "accepted connection from trusted peer");
                 // M2: hand `conn` to the MDCE sync protocol handler based
-                // on its ALPN. For M0/M1 we accept and hold; protocol
-                // handlers land with the catalog.
-                let _ = conn;
+                // on its ALPN. For M0 we hold trusted connections open so
+                // the accept gate has a stable accepted state.
+                conn.closed().await;
             });
         }
     })
@@ -157,32 +166,33 @@ impl MeshDiscovery {
     }
 
     /// Bridge iroh's discovery stream into `DiscoveryEvent`s.
-    fn spawn_ingest(&self, endpoint: &Endpoint) {
+    fn spawn_ingest(&self, mdns: MdnsAddressLookup) {
         let tx = self.tx.clone();
         let known = self.known.clone();
-        let mut stream = endpoint.discovery_stream();
         tokio::spawn(async move {
             use futures::StreamExt;
+            let mut stream = mdns.subscribe().await;
             while let Some(item) = stream.next().await {
-                let Ok(discovered) = item else { continue };
-                // NOTE(M0): field/method names on the discovery item are
-                // the most version-sensitive part of this file. Against
-                // iroh 1.0.x the item exposes the remote's node id and
-                // its direct addresses; adjust accessors to the pinned
-                // docs if the names drifted.
-                let node_id = discovered.node_id().to_string();
-                let addrs: Vec<String> = discovered
-                    .node_addr()
-                    .direct_addresses()
-                    .map(|a| a.to_string())
-                    .collect();
-                let info = PeerInfo {
-                    node_id: node_id.clone(),
-                    addrs,
-                    source: DiscoverySource::Mdns,
-                };
-                known.write().await.insert(node_id, info.clone());
-                let _ = tx.send(DiscoveryEvent::Seen(info));
+                match item {
+                    MdnsDiscoveryEvent::Discovered { endpoint_info, .. } => {
+                        let node_id = endpoint_info.endpoint_id.to_string();
+                        let addrs: Vec<String> =
+                            endpoint_info.ip_addrs().map(|a| a.to_string()).collect();
+                        let info = PeerInfo {
+                            node_id: node_id.clone(),
+                            addrs,
+                            source: DiscoverySource::Mdns,
+                        };
+                        known.write().await.insert(node_id, info.clone());
+                        let _ = tx.send(DiscoveryEvent::Seen(info));
+                    }
+                    MdnsDiscoveryEvent::Expired { endpoint_id } => {
+                        let node_id = endpoint_id.to_string();
+                        known.write().await.remove(&node_id);
+                        let _ = tx.send(DiscoveryEvent::Expired { node_id });
+                    }
+                    _ => {}
+                }
             }
         });
     }

@@ -31,11 +31,15 @@ never interprets or redacts private data.
 a buggy provider build cannot leak a private collection.
 
 ## ADR-5 — Pinned iroh behind an adapter boundary
-iroh is pinned to an exact version (=1.0.3, iroh-blobs =0.103.0) and
-confined to `link-core/src/iroh_adapter.rs` (identity re-uses its key
-types). Everything else depends on the `Discovery`/`MeshTransport`
-traits and `link-types`. Version churn breaks one file; platform-specific
-discovery (iOS Bonjour) slots in without touching consumers.
+iroh is pinned to exact versions (`iroh =1.0.3`,
+`iroh-mdns-address-lookup =0.4.0`, `iroh-blobs =0.103.0`) and confined
+to `link-core/src/iroh_adapter.rs` (identity re-uses its key types).
+The iroh 1.0 rename from discovery to address lookup is absorbed by the
+adapter: mDNS lives in `iroh-mdns-address-lookup`, `NodeId` became
+`EndpointId`, and consumers still see only the `Discovery` /
+`MeshTransport` traits plus `link-types`. Version churn breaks one file;
+platform-specific discovery (iOS Bonjour) slots in without touching
+consumers.
 
 ## ADR-6 — Hand-rolled LWW CRDT, not a library
 The MDCE catalog is a flat LWW map with vector clocks, tombstones, and a

@@ -85,9 +85,12 @@ Notes:
   then register.
 - `iroh_mdns_address_lookup::DiscoveryEvent` is `#[non_exhaustive]` — the
   match needs a wildcard arm.
-- Set `service_name("_mnelink._udp")` explicitly. This is the same string
-  M4's iOS `NSBonjourServices` Info.plist entry will declare (ADR-1), so
-  fixing it now keeps desktop and iOS on one service name.
+- Set `service_name("mnelink")` explicitly — the **bare** name, with no
+  underscore and no transport suffix. The crate wraps it itself, producing
+  `<endpoint-id>._mnelink._udp.local`. Passing `"_mnelink._udp"` here would
+  yield a broken `._mnelink._udp._udp.local`. The corresponding M4 iOS
+  `NSBonjourServices` Info.plist entry is the wrapped form, `_mnelink._udp`
+  (ADR-1). Desktop and iOS must agree on that wrapped string.
 - The trust-gated accept loop and the outbound dial gate keep their current
   semantics exactly. Zero-trust LAN behaviour must not regress.
 
