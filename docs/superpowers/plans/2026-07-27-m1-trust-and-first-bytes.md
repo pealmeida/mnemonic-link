@@ -34,8 +34,22 @@ iroh-blobs =0.103.0, rusqlite 0.40 (bundled), axum 0.8, tokio, clap 4.
   except `mnelink/pair/1`.
 - Fingerprints are always the `xxxx-xxxx-xxxx` form from
   `link_core::identity::fingerprint_of`. Do not invent a second format.
-- Gate for every task: `cargo clippy --workspace --all-targets --offline -- -D warnings`
-  and `cargo test --workspace --offline` must both be green before committing.
+- **No socket binding.** The execution sandbox denies binding any socket, even
+  on loopback (`Failed to bind sockets: Operation not permitted`). Every test
+  that starts a `LinkNode` therefore **cannot run here** — including the
+  existing `m0_acceptance` suite. This is an environment limit, not a bug in
+  the code, and it is not something to work around by weakening the tests.
+- **Split gate.** Before each commit, all three must hold:
+  1. `cargo clippy --workspace --all-targets --offline -- -D warnings` — clean.
+  2. `cargo test --workspace --offline --lib` — green. These are the unit tests;
+     none of them binds a socket.
+  3. `cargo test --workspace --offline --no-run` — compiles. This proves the
+     socket-dependent integration tests build, without running them.
+
+  **Still write the integration tests** specified in each task. The reviewer
+  runs them in an environment that permits sockets; a task is not complete
+  without them just because they cannot execute here. Report clearly which
+  tests you could not run.
 
 ---
 
@@ -278,8 +292,10 @@ once.
 
 - [ ] **Step 2: Run the test to verify it fails**
 
-Run: `cargo test --offline -p link-core --test m1_pairing`
-Expected: FAIL — `no method named open_pairing`.
+Run: `cargo test --offline -p link-core --test m1_pairing --no-run`
+Expected: FAIL to compile — `no method named open_pairing`. (Use `--no-run`:
+this suite binds sockets and cannot execute in the sandbox. Compilation failure
+is the red signal here.)
 
 - [ ] **Step 3: Write the implementation**
 
@@ -359,8 +375,10 @@ Implement `open_pairing` as a copy of `open` with the trust check removed and
 
 - [ ] **Step 4: Run the tests to verify they pass**
 
-Run: `cargo test --offline -p link-core`
-Expected: PASS — m0_acceptance still green plus 2 new pairing tests.
+Run: `cargo test --offline -p link-core --no-run` (compiles) and
+`cargo test --offline -p link-core --lib` (green).
+Expected: both succeed. The `m1_pairing` and `m0_acceptance` suites compile but
+are **not** runnable in the sandbox — the reviewer executes them.
 
 - [ ] **Step 5: Commit**
 
@@ -628,8 +646,8 @@ Add `use anyhow::Context;` to the CLI imports if it is not already present.
 
 - [ ] **Step 4: Run the tests to verify they pass**
 
-Run: `cargo test --offline -p link-core --test m1_pairing`
-Expected: PASS — 4 tests.
+Run: `cargo test --offline -p link-core --test m1_pairing --no-run`
+Expected: compiles clean. The 4 tests are executed by the reviewer.
 
 - [ ] **Step 5: Commit**
 
@@ -1005,8 +1023,8 @@ terminates. `accept_offers` is the loop that calls it repeatedly.
 
 - [ ] **Step 2: Run the test to verify it fails**
 
-Run: `cargo test --offline -p link-core --test m1_transfer`
-Expected: FAIL — `could not find transfer in link_core`.
+Run: `cargo test --offline -p link-core --test m1_transfer --no-run`
+Expected: FAIL to compile — `could not find transfer in link_core`.
 
 - [ ] **Step 3: Write the implementation**
 
@@ -1044,8 +1062,8 @@ literal NodeId.
 
 - [ ] **Step 4: Run the test to verify it passes**
 
-Run: `cargo test --offline -p link-core --test m1_transfer`
-Expected: PASS.
+Run: `cargo test --offline -p link-core --test m1_transfer --no-run`
+Expected: compiles clean. Executed by the reviewer.
 
 - [ ] **Step 5: Commit**
 
@@ -1146,7 +1164,10 @@ capability is exercisable per ADR-8.
 Run: `cargo test --offline -p link-daemon`
 Expected: PASS.
 
-- [ ] **Step 5: Verify end to end by hand**
+- [ ] **Step 5: Verify end to end by hand — REVIEWER ONLY**
+
+Binding `127.0.0.1:9482` is not permitted in the sandbox. Skip this step and
+note it in your report; the reviewer runs it.
 
 ```bash
 cargo run --offline -p link-daemon &
@@ -1247,10 +1268,11 @@ only when it returns true. Note the shared map is behind an
 Run: `cargo test --offline -p link-core`
 Expected: PASS — all tests including the two new ones.
 
-- [ ] **Step 5: Verify by hand**
+- [ ] **Step 5: Verify by hand — REVIEWER ONLY**
 
-Run two nodes for ~20 seconds as in `docs/DEV_SETUP.md`. Expected: each node
-prints roughly one `SEEN` line per peer, not one per announcement.
+Requires binding sockets, so skip it in the sandbox. The reviewer runs two nodes
+for ~20 seconds as in `docs/DEV_SETUP.md` and expects roughly one `SEEN` line per
+peer rather than one per announcement.
 
 - [ ] **Step 6: Commit**
 
