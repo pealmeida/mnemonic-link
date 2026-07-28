@@ -18,7 +18,7 @@
 - **No filesystem watching.** `notify` is not vendored. The connector polls.
 - **Fail closed.** Every ambiguous or failing path must resolve to *less* sharing. An unclassified folder is `Private`. Malformed frontmatter means "no declaration", not "assume permissive".
 - **Never write to the vault.** The connector opens files read-only. There is no code path that creates, modifies, or deletes anything under a vault root.
-- **The ceiling is enforced outside the connector.** `CollectionPolicy::clamp` runs in `link-core`, so a buggy connector cannot raise its own permissions.
+- **The ceiling is enforced outside the connector.** `push_entry` requires an `Authorized`, which only `ProviderRegistry::authorize_push` can mint and which clamps as it mints. Do not add a way to construct one by hand: a buggy connector must not be able to raise its own permissions, and that only holds while the type is unconstructable from outside.
 - **Definition of done for every task** — all four must pass:
   1. `cargo clippy --workspace --all-targets --offline -- -D warnings` — clean.
   2. `cargo test --workspace --offline --lib` — green.

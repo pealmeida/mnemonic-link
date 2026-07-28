@@ -6,6 +6,8 @@ manifest below is the formal interface between the two — and, for the
 thesis: policy is a Vault concern, enforcement of data movement is a
 MneLINK concern.
 
+Provider registration is implemented as of M6.
+
 All endpoints bind to `127.0.0.1:9482` only. Nothing here is reachable
 from the network.
 
@@ -38,6 +40,17 @@ Rules enforced by `link-core`:
   requires re-registering the manifest — a deliberate, auditable act.
 - Registration is idempotent per `provider_id`; re-registering replaces
   the manifest and rotates the token.
+
+Authenticate subsequent pushes with the returned token:
+
+```
+POST /v1/context/push
+X-Provider-Token: <provider_token>
+```
+
+A manifest may only declare collections inside its own `vault/<id>/`
+namespace; registering cannot be used to reach another provider's scopes.
+Re-registering rotates the token, so the previous one stops working.
 
 ## 2. Visibility levels
 

@@ -18,7 +18,7 @@ at `http://127.0.0.1:9482/`.
 |---|---|---|---|
 | `get_identity` | — | `GET /v1/ui/get_identity` | `{ node_id, fingerprint, alias, kind, data_dir, api, version }` |
 | `list_peers` | — | `GET /v1/ui/list_peers` | `[{ node_id, fingerprint, alias, kind, paired, online, rtt }]` |
-| `list_providers` | — | `GET /v1/ui/list_providers` | `[]` until M3-full |
+| `list_providers` | — | `GET /v1/ui/list_providers` | `[{ provider_id, name, collections }]` |
 | `query_catalog` | `{ scope }` | `GET /v1/ui/query_catalog?scope=` | `[MdceEntryView]` (`scope=*` is all entries) |
 | `list_grants` | — | `GET /v1/ui/list_grants` | `[]` until M3-full |
 | `get_settings` | — | `GET /v1/ui/get_settings` | `{ sync_catalog, watch_folder, auto_accept_safe }` |
@@ -43,6 +43,18 @@ protocol concept. `decision` is `once` / `always` / `deny`.
 carrying Tailscale's own backend state, e.g. `NeedsLogin`), or `available`
 (with `peers`, the count of online tailnet devices — not the count running
 MneLINK, which is only known after a sweep).
+
+### `GET /v1/ui/vault_status`
+
+```json
+[{ "name": "personal", "indexed": 42, "skipped": 0,
+   "unclassified_folders": ["Inbox", "Templates"], "unclassified_notes": 137 }]
+```
+
+`unclassified_*` is the important part. Those notes are **not shared** and
+never reach the catalog. Surface this prominently: a user who sees an empty
+catalog with no explanation will reasonably conclude the connector is
+broken.
 
 ### `tailnet_enabled` setting
 

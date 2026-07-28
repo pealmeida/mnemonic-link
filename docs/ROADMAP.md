@@ -93,6 +93,21 @@ one tailnet, discover each other, pair with fingerprint confirmation,
 transfer a file, and converge their catalogs; a `private` entry still never
 crosses; an unpaired tailnet member is refused at both accept and dial.
 
+## M6 — Provider path & vault connector
+
+- `ProviderRegistry`: manifests plus hashed tokens, one `authorize`
+  function deciding scope ownership and ceiling.
+- `POST /v1/providers/register`; `X-Provider-Token` on context pushes.
+- `link-vault`: a read-only markdown-folder connector serving Obsidian,
+  polling for changes and reading two frontmatter keys.
+- Unclassified folders share nothing, and `vault_status` says so.
+
+**Accepted when:** an Obsidian vault is connected, notes in classified
+folders appear in the catalog at their clamped visibility, notes in
+unclassified folders produce no entry at all, frontmatter can lower but
+never raise a note's visibility, and the mutation test on the unclassified
+default fails when that default is flipped.
+
 ## Out of scope for v1 (unchanged from PRD)
 
 - A MneLINK-operated internet relay, or NAT hole-punching through one.

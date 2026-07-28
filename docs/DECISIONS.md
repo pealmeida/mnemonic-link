@@ -138,3 +138,51 @@ Consequences:
 - The bridge is opt-in. Detecting a tailnet does not mean using it.
 - Zero new dependencies: `MemoryLookup` ships with iroh, status comes from a
   subprocess, the beacon uses `tokio::net`.
+
+## ADR-11 — A generic folder connector, not an Obsidian plugin
+**Status:** accepted for M6.
+
+An Obsidian vault is a folder of markdown with YAML frontmatter. Nothing
+about it is proprietary, so one filesystem connector serves Obsidian,
+Logseq, plain notes and anything later — from one Rust implementation, with
+no second toolchain and no plugin-store dependency.
+
+**Publish only.** MDCE resolves conflicts by last-writer-wins, which is
+correct for ~200-byte metadata and destructive for document bodies: two
+devices editing one note would silently discard an edit. Obsidian Sync,
+Syncthing and iCloud already occupy that ground. The connector never writes
+to a vault.
+
+**The connector is a client, not a component.** It runs inside the daemon
+process but registers a manifest, receives a token, and pushes through the
+same authorized path Sovereign Vault will use. It cannot write a scope its
+manifest does not own.
+
+The ceiling is enforced *structurally* rather than by convention.
+`push_entry` requires an `Authorized`, whose fields are private and which
+only `ProviderRegistry::authorize_push` can mint — and that clamps to the
+collection ceiling as it does. A value carrying an unclamped visibility
+cannot be constructed, so ADR-4(c) holds by type rather than by every caller
+remembering to clamp.
+
+This was not true when first written. `push_entry` originally took a bare
+visibility and trusted it, and the only clamp on the in-process path lived
+inside the connector — the very component the guarantee is meant to
+constrain. The claim was in the spec, so it propagated into this ADR before
+anyone checked it against the code. Worth remembering that documentation
+generated from a design inherits the design's errors.
+
+The gap this leaves — our connector never exercising HTTP — is closed by
+`crates/link-daemon/tests/m6_provider_http.rs` rather than assumed away.
+
+**Two offline constraints turned out to be features.** `notify` is not
+vendored, so the connector polls, which sidesteps the partial-write
+debouncing the M3 roadmap entry worried about. No YAML parser is vendored,
+so frontmatter reading is limited to `mnelink` and `tags` — making ADR-4's
+"MneLINK never interprets private data" a property of capability rather than
+discipline. Neither limitation should be lifted casually.
+
+**Unclassified means private, loudly.** A folder with no declared policy
+shares nothing, and `vault_status` reports how many such folders exist. A
+fail-closed default nobody can see is indistinguishable from a broken
+connector, which is how users end up disabling safety features.
