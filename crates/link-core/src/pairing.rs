@@ -52,32 +52,50 @@ pub async fn initiate(
     }
 
     let mut stream = node.mesh.open_pairing(target).await?;
-    stream
+    if let Err(err) = stream
         .send(&encode(&PairMessage::Hello {
             node_id: node.identity.node_id_string(),
             alias: alias.to_string(),
         }))
-        .await?;
+        .await
+    {
+        let _ = stream.close().await;
+        return Err(err);
+    }
 
-    let Some(bytes) = stream.recv().await? else {
-        let _ = stream.finish().await;
-        anyhow::bail!("peer closed the pairing stream without answering");
+    let bytes = match stream.recv().await {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            let _ = stream.close().await;
+            anyhow::bail!("peer closed the pairing stream without answering");
+        }
+        Err(err) => {
+            let _ = stream.close().await;
+            return Err(err);
+        }
     };
-    match decode(&bytes)? {
+    let message = match decode(&bytes) {
+        Ok(message) => message,
+        Err(err) => {
+            let _ = stream.close().await;
+            return Err(err);
+        }
+    };
+    match message {
         PairMessage::Accept { node_id, alias } => {
             if node_id != target {
-                let _ = stream.finish().await;
+                let _ = stream.close().await;
                 anyhow::bail!("peer answered with a different NodeId than we dialed");
             }
-            stream.finish().await?;
+            stream.close().await?;
             Ok(Some(node.trust.add(node_id, alias)?))
         }
         PairMessage::Reject => {
-            stream.finish().await?;
+            stream.close().await?;
             Ok(None)
         }
         PairMessage::Hello { .. } => {
-            let _ = stream.finish().await;
+            let _ = stream.close().await;
             anyhow::bail!("peer replied Hello to a Hello");
         }
     }
@@ -96,40 +114,73 @@ pub async fn respond(
         mut stream,
     } = inbound;
 
-    let Some(bytes) = stream.recv().await? else {
-        let _ = stream.finish().await;
-        anyhow::bail!("pairing stream closed before Hello");
+    let bytes = match stream.recv().await {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            let _ = stream.close().await;
+            anyhow::bail!("pairing stream closed before Hello");
+        }
+        Err(err) => {
+            let _ = stream.close().await;
+            return Err(err);
+        }
+    };
+    let message = match decode(&bytes) {
+        Ok(message) => message,
+        Err(err) => {
+            let _ = stream.close().await;
+            return Err(err);
+        }
     };
     let PairMessage::Hello {
         node_id: claimed,
         alias: peer_alias,
-    } = decode(&bytes)?
+    } = message
     else {
-        let _ = stream.finish().await;
+        let _ = stream.close().await;
         anyhow::bail!("expected Hello as the first pairing message");
     };
 
     // The authenticated identity is the QUIC remote id, never the claim in
     // the payload. A mismatch means the peer is lying about who it is.
     if claimed != node_id {
-        let _ = stream.finish().await;
+        let _ = stream.close().await;
         anyhow::bail!("pairing Hello claimed a NodeId that is not the connection's");
     }
 
-    let fingerprint = fingerprint_of_str(&node_id)?;
+    let fingerprint = match fingerprint_of_str(&node_id) {
+        Ok(fingerprint) => fingerprint,
+        Err(err) => {
+            let _ = stream.close().await;
+            return Err(err);
+        }
+    };
     if !confirm(&fingerprint, &peer_alias) {
-        stream.send(&encode(&PairMessage::Reject)).await?;
+        if let Err(err) = stream.send(&encode(&PairMessage::Reject)).await {
+            let _ = stream.close().await;
+            return Err(err);
+        }
         stream.finish().await?;
         return Ok(None);
     }
 
-    let peer = node.trust.add(node_id, peer_alias)?;
-    stream
+    let peer = match node.trust.add(node_id, peer_alias) {
+        Ok(peer) => peer,
+        Err(err) => {
+            let _ = stream.close().await;
+            return Err(err);
+        }
+    };
+    if let Err(err) = stream
         .send(&encode(&PairMessage::Accept {
             node_id: node.identity.node_id_string(),
             alias: alias.to_string(),
         }))
-        .await?;
+        .await
+    {
+        let _ = stream.close().await;
+        return Err(err);
+    }
     stream.finish().await?;
     Ok(Some(peer))
 }

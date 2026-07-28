@@ -27,7 +27,12 @@ pub struct InboundOffer {
 pub trait MeshStream: Send {
     async fn send(&mut self, data: &[u8]) -> anyhow::Result<()>;
     async fn recv(&mut self) -> anyhow::Result<Option<Vec<u8>>>;
+    /// Finish the send side, then wait briefly for the peer to close before
+    /// releasing the connection. Used by the side that sent the final message.
     async fn finish(self: Box<Self>) -> anyhow::Result<()>;
+    /// Finish the send side and release the connection immediately. Used by
+    /// the side that has read the final message.
+    async fn close(self: Box<Self>) -> anyhow::Result<()>;
 }
 
 #[async_trait]

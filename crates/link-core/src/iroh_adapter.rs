@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
@@ -386,6 +387,17 @@ impl MeshStream for IrohStream {
     }
 
     async fn finish(mut self: Box<Self>) -> Result<()> {
+        self.send.finish().context("finishing stream")?;
+        // Pairing is the one pre-trust protocol. Never let a peer that sends
+        // a final message and then hangs keep one of our tasks alive forever.
+        // Dropping after the timeout releases the connection either way.
+        if let Some(conn) = self._conn.as_ref() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+        }
+        Ok(())
+    }
+
+    async fn close(mut self: Box<Self>) -> Result<()> {
         self.send.finish().context("finishing stream")?;
         Ok(())
     }
