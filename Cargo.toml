@@ -37,6 +37,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 directories = "6"
 rand = "0.8"
+blake3 = "1"
+subtle = "2"
+hex = "0.4"
 
 # -- Catalog persistence (ADR-7: SQLite from day one) --
 # `bundled` compiles SQLite from source, so there is no system libsqlite3

@@ -15,6 +15,7 @@ pub mod discovery;
 pub mod identity;
 pub mod iroh_adapter;
 pub mod pairing;
+pub mod provider;
 pub mod sync;
 pub mod tailnet;
 pub mod transfer;
@@ -79,6 +80,10 @@ impl Config {
 
     pub fn trust_path(&self) -> PathBuf {
         self.data_dir.join("trusted_peers.json")
+    }
+
+    pub fn providers_path(&self) -> PathBuf {
+        self.data_dir.join("providers.json")
     }
 
     pub fn catalog_path(&self) -> PathBuf {

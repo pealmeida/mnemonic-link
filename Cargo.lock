@@ -3113,8 +3113,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "blake3",
  "directories",
  "futures",
+ "hex",
  "iroh",
  "iroh-blobs",
  "iroh-mdns-address-lookup",
@@ -3123,6 +3125,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "subtle",
  "thiserror 2.0.19",
  "tokio",
  "tracing",

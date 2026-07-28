@@ -1,0 +1,294 @@
+//! Provider registration and scope authorization.
+//!
+//! `authorize` is deliberately the single site where "may this writer touch
+//! this scope, and under what ceiling" is decided — the way
+//! `MdceEntry::wins_over` is the single site for LWW resolution (ADR-6).
+//! Every component, and the thesis, can point at one auditable function.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+use anyhow::{Context, Result};
+use link_types::{CollectionPolicy, ProviderManifest};
+use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
+
+/// One provider's registration as persisted. The token is represented only
+/// by its hash: a leaked `providers.json` must not hand over working
+/// credentials.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ProviderRecord {
+    #[serde(flatten)]
+    manifest: ProviderManifest,
+    /// Hex-encoded BLAKE3 of the issued token.
+    token_hash: String,
+}
+
+#[derive(Debug)]
+struct Inner {
+    path: PathBuf,
+    providers: HashMap<String, ProviderRecord>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProviderRegistry {
+    inner: Arc<RwLock<Inner>>,
+}
+
+fn hash_token(token: &str) -> String {
+    hex::encode(blake3::hash(token.as_bytes()).as_bytes())
+}
+
+impl ProviderRegistry {
+    pub fn load_or_default(path: &Path) -> Result<Self> {
+        let providers = if path.exists() {
+            let raw = std::fs::read_to_string(path)
+                .with_context(|| format!("reading {}", path.display()))?;
+            let list: Vec<ProviderRecord> =
+                serde_json::from_str(&raw).context("providers.json is malformed")?;
+            list.into_iter()
+                .map(|r| (r.manifest.provider_id.clone(), r))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        Ok(Self {
+            inner: Arc::new(RwLock::new(Inner {
+                path: path.to_path_buf(),
+                providers,
+            })),
+        })
+    }
+
+    /// Register or re-register. Idempotent per `provider_id`: the manifest is
+    /// replaced and the token rotated, so loosening a ceiling is a
+    /// deliberate, auditable act that also invalidates the old credential.
+    pub fn register(&self, manifest: ProviderManifest) -> Result<String> {
+        let token = new_token();
+        let record = ProviderRecord {
+            token_hash: hash_token(&token),
+            manifest,
+        };
+        {
+            let mut guard = self.inner.write().expect("poisoned");
+            guard
+                .providers
+                .insert(record.manifest.provider_id.clone(), record);
+            persist(&guard)?;
+        }
+        Ok(token)
+    }
+
+    /// The one authorization decision. `None` means refused, for any reason:
+    /// unknown token, wrong provider, or a scope this provider does not own.
+    ///
+    /// Returns an owned policy rather than a borrow because the registry is
+    /// behind a lock; callers need the ceiling after the guard is dropped.
+    pub fn authorize(&self, token: &str, scope: &str) -> Option<CollectionPolicy> {
+        if token.is_empty() {
+            return None;
+        }
+        let candidate = hash_token(token);
+        let guard = self.inner.read().expect("poisoned");
+        for record in guard.providers.values() {
+            // Constant time, so a wrong token cannot be discovered by
+            // measuring how long the comparison takes.
+            let matches: bool = record
+                .token_hash
+                .as_bytes()
+                .ct_eq(candidate.as_bytes())
+                .into();
+            if !matches {
+                continue;
+            }
+            // The most specific collection wins, so a `journal/*` carve-out
+            // inside a broader `notes/*` grant is honoured.
+            return record
+                .manifest
+                .collections
+                .iter()
+                .filter(|c| c.matches(scope))
+                .max_by_key(|c| c.scope.len())
+                .cloned();
+        }
+        None
+    }
+
+    /// Registered manifests, for `list_providers`. Never exposes tokens.
+    pub fn manifests(&self) -> Vec<ProviderManifest> {
+        let guard = self.inner.read().expect("poisoned");
+        let mut out: Vec<ProviderManifest> = guard
+            .providers
+            .values()
+            .map(|r| r.manifest.clone())
+            .collect();
+        out.sort_by(|a, b| a.provider_id.cmp(&b.provider_id));
+        out
+    }
+}
+
+fn persist(inner: &Inner) -> Result<()> {
+    let list: Vec<&ProviderRecord> = inner.providers.values().collect();
+    let raw = serde_json::to_string_pretty(&list).context("serialising providers.json")?;
+    if let Some(parent) = inner.path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    std::fs::write(&inner.path, raw).with_context(|| format!("writing {}", inner.path.display()))
+}
+
+fn new_token() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use link_types::Visibility;
+
+    fn manifest(id: &str) -> ProviderManifest {
+        ProviderManifest {
+            provider_id: id.into(),
+            name: "Test Provider".into(),
+            collections: vec![
+                CollectionPolicy {
+                    scope: format!("vault/{id}/notes/*"),
+                    default_visibility: Visibility::Safe,
+                },
+                CollectionPolicy {
+                    scope: format!("vault/{id}/journal/*"),
+                    default_visibility: Visibility::Private,
+                },
+            ],
+        }
+    }
+
+    fn registry() -> (ProviderRegistry, tempdir::Guard) {
+        let guard = tempdir::Guard::new();
+        (
+            ProviderRegistry::load_or_default(&guard.path().join("providers.json")).unwrap(),
+            guard,
+        )
+    }
+
+    #[test]
+    fn a_registered_provider_may_write_its_own_scopes() {
+        let (reg, _g) = registry();
+        let token = reg.register(manifest("alpha")).unwrap();
+        let policy = reg
+            .authorize(&token, "vault/alpha/notes/work")
+            .expect("owner must be authorized");
+        assert_eq!(policy.default_visibility, Visibility::Safe);
+    }
+
+    #[test]
+    fn a_provider_may_not_write_a_scope_it_does_not_own() {
+        let (reg, _g) = registry();
+        let token = reg.register(manifest("alpha")).unwrap();
+        assert!(reg.authorize(&token, "vault/beta/notes/work").is_none());
+        assert!(reg.authorize(&token, "mace/agent/x").is_none());
+    }
+
+    #[test]
+    fn another_providers_token_is_refused() {
+        let (reg, _g) = registry();
+        let _alpha = reg.register(manifest("alpha")).unwrap();
+        let beta = reg.register(manifest("beta")).unwrap();
+        assert!(
+            reg.authorize(&beta, "vault/alpha/notes/work").is_none(),
+            "beta's token must not unlock alpha's scopes"
+        );
+    }
+
+    #[test]
+    fn an_unknown_token_is_refused() {
+        let (reg, _g) = registry();
+        reg.register(manifest("alpha")).unwrap();
+        assert!(reg.authorize("not-a-real-token", "vault/alpha/notes/work").is_none());
+        assert!(reg.authorize("", "vault/alpha/notes/work").is_none());
+    }
+
+    #[test]
+    fn the_most_specific_collection_wins() {
+        let (reg, _g) = registry();
+        let token = reg.register(manifest("alpha")).unwrap();
+        // journal is Private even though notes is Safe; the scope must pick
+        // its own collection, not the first that happens to match.
+        let policy = reg.authorize(&token, "vault/alpha/journal/2026").unwrap();
+        assert_eq!(policy.default_visibility, Visibility::Private);
+    }
+
+    #[test]
+    fn re_registering_rotates_the_token_and_replaces_the_manifest() {
+        let (reg, _g) = registry();
+        let first = reg.register(manifest("alpha")).unwrap();
+        let second = reg.register(manifest("alpha")).unwrap();
+        assert_ne!(first, second, "re-registration must rotate the token");
+        assert!(
+            reg.authorize(&first, "vault/alpha/notes/x").is_none(),
+            "the old token must stop working"
+        );
+        assert!(reg.authorize(&second, "vault/alpha/notes/x").is_some());
+        assert_eq!(reg.manifests().len(), 1, "still one provider, not two");
+    }
+
+    #[test]
+    fn registrations_survive_a_reload() {
+        let guard = tempdir::Guard::new();
+        let path = guard.path().join("providers.json");
+        let token = {
+            let reg = ProviderRegistry::load_or_default(&path).unwrap();
+            reg.register(manifest("alpha")).unwrap()
+        };
+        let reloaded = ProviderRegistry::load_or_default(&path).unwrap();
+        assert!(reloaded.authorize(&token, "vault/alpha/notes/x").is_some());
+    }
+
+    #[test]
+    fn the_token_itself_is_never_written_to_disk() {
+        let guard = tempdir::Guard::new();
+        let path = guard.path().join("providers.json");
+        let reg = ProviderRegistry::load_or_default(&path).unwrap();
+        let token = reg.register(manifest("alpha")).unwrap();
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !on_disk.contains(&token),
+            "a leaked providers.json must not hand over working tokens"
+        );
+    }
+
+    /// Minimal scratch directory helper; the crate has no tempfile dependency.
+    mod tempdir {
+        use std::path::{Path, PathBuf};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+
+        pub struct Guard(PathBuf);
+        impl Guard {
+            pub fn new() -> Self {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos();
+                let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+                let dir = std::env::temp_dir()
+                    .join(format!("mnelink-provider-{}-{nanos}-{sequence}", std::process::id()));
+                std::fs::create_dir_all(&dir).unwrap();
+                Self(dir)
+            }
+            pub fn path(&self) -> &Path {
+                &self.0
+            }
+        }
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+}
