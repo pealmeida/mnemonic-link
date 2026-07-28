@@ -9,17 +9,18 @@
 use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::Mutex;
 
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use iroh::{endpoint::presets, Endpoint, EndpointId};
 use iroh_mdns_address_lookup::{DiscoveryEvent as MdnsDiscoveryEvent, MdnsAddressLookup};
 use link_types::{DiscoverySource, PeerInfo};
-use tokio::sync::{broadcast, RwLock};
+use tokio::sync::{broadcast, mpsc, RwLock};
 
 use crate::discovery::{Discovery, DiscoveryEvent};
 use crate::identity::Identity;
-use crate::transport::{MeshStream, MeshTransport};
+use crate::transport::{InboundPairing, MeshStream, MeshTransport};
 use crate::trust::TrustStore;
 
 /// Live iroh endpoint + discovery state + trust-gated accept loop.
@@ -29,6 +30,7 @@ pub struct IrohMesh {
     local_node_id: String,
     discovery: MeshDiscovery,
     trust: TrustStore,
+    pairing_rx: Mutex<Option<mpsc::Receiver<InboundPairing>>>,
     accept_task: tokio::task::JoinHandle<()>,
 }
 
@@ -38,7 +40,10 @@ impl IrohMesh {
         // avoids the n0 relay/DNS defaults; mDNS is registered below.
         let endpoint = Endpoint::builder(presets::Minimal)
             .secret_key(identity.secret().clone())
-            .alpns(vec![crate::alpn::SYNC.to_vec()])
+            .alpns(vec![
+                crate::alpn::SYNC.to_vec(),
+                crate::alpn::PAIR.to_vec(),
+            ])
             .bind()
             .await
             .context("binding iroh endpoint")?;
@@ -56,9 +61,11 @@ impl IrohMesh {
 
         discovery.spawn_ingest(mdns.clone());
 
+        let (pairing_tx, pairing_rx) = mpsc::channel(8);
+
         // Accept loop: drop anything from an untrusted EndpointId before the
-        // application ever sees it (Zero-Trust LAN, arch doc §5).
-        let accept_task = spawn_accept_loop(endpoint.clone(), trust.clone());
+        // application ever sees it, except the pairing ALPN carve-out.
+        let accept_task = spawn_accept_loop(endpoint.clone(), trust.clone(), pairing_tx);
 
         Ok(Self {
             endpoint,
@@ -66,6 +73,7 @@ impl IrohMesh {
             local_node_id,
             discovery,
             trust,
+            pairing_rx: Mutex::new(Some(pairing_rx)),
             accept_task,
         })
     }
@@ -109,12 +117,32 @@ impl MeshTransport for IrohMesh {
         let (send, recv) = conn.open_bi().await.context("opening bi-stream")?;
         Ok(Box::new(IrohStream { send, recv }))
     }
+
+    async fn open_pairing(&self, node_id: &str) -> Result<Box<dyn MeshStream>> {
+        let target = EndpointId::from_str(node_id).context("invalid EndpointId")?;
+        let conn = self
+            .endpoint
+            .connect(target, crate::alpn::PAIR)
+            .await
+            .context("connecting to peer for pairing")?;
+        let (send, recv) = conn.open_bi().await.context("opening pairing bi-stream")?;
+        Ok(Box::new(IrohStream { send, recv }))
+    }
+
+    fn inbound_pairing(&self) -> Option<mpsc::Receiver<InboundPairing>> {
+        self.pairing_rx.lock().unwrap().take()
+    }
 }
 
-fn spawn_accept_loop(endpoint: Endpoint, trust: TrustStore) -> tokio::task::JoinHandle<()> {
+fn spawn_accept_loop(
+    endpoint: Endpoint,
+    trust: TrustStore,
+    pairing_tx: mpsc::Sender<InboundPairing>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         while let Some(incoming) = endpoint.accept().await {
             let trust = trust.clone();
+            let pairing_tx = pairing_tx.clone();
             tokio::spawn(async move {
                 let connecting = match incoming.accept() {
                     Ok(c) => c,
@@ -131,11 +159,39 @@ fn spawn_accept_loop(endpoint: Endpoint, trust: TrustStore) -> tokio::task::Join
                     }
                 };
                 let remote = conn.remote_id().to_string();
-                if !trust.is_trusted(&remote) {
+                // Verified against iroh 1.0.3: `Connection::alpn()` returns
+                // `&[u8]`, not an Option. Compare it directly.
+                let is_pairing = conn.alpn() == crate::alpn::PAIR;
+
+                if !is_pairing && !trust.is_trusted(&remote) {
                     tracing::warn!(peer = %remote, "dropping connection from untrusted peer");
                     conn.close(0u32.into(), b"untrusted");
                     return;
                 }
+
+                if is_pairing {
+                    // The ONE pre-trust path. Accepting here grants nothing:
+                    // the responder still has to confirm a fingerprint before
+                    // anything is written to the trust store.
+                    let (send, recv) = match conn.accept_bi().await {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            tracing::debug!(%err, "pairing stream never opened");
+                            return;
+                        }
+                    };
+                    let inbound = InboundPairing {
+                        node_id: remote.clone(),
+                        stream: Box::new(IrohStream { send, recv }),
+                    };
+                    // try_send, not send: if the queue is full we drop the
+                    // request rather than let an unpaired peer make us block.
+                    if pairing_tx.try_send(inbound).is_err() {
+                        tracing::warn!(peer = %remote, "pairing queue full; dropping request");
+                    }
+                    return;
+                }
+
                 tracing::info!(peer = %remote, "accepted connection from trusted peer");
                 // M2: hand `conn` to the MDCE sync protocol handler based
                 // on its ALPN. For M0 we hold trusted connections open so

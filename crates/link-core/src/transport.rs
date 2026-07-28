@@ -9,6 +9,12 @@ use async_trait::async_trait;
 
 use crate::discovery::Discovery;
 
+/// An inbound pairing request that arrived before any trust existed.
+pub struct InboundPairing {
+    pub node_id: String,
+    pub stream: Box<dyn MeshStream>,
+}
+
 /// A bidirectional byte stream to a trusted peer, opened under a given
 /// ALPN (see `crate::alpn`).
 #[async_trait]
@@ -29,4 +35,12 @@ pub trait MeshTransport: Send + Sync {
     /// Open a stream to `node_id` under `alpn`. Fails if the peer is not
     /// trusted, not reachable, or rejects the connection.
     async fn open(&self, node_id: &str, alpn: &[u8]) -> anyhow::Result<Box<dyn MeshStream>>;
+
+    /// Dial a peer on the pairing ALPN, deliberately bypassing the outbound
+    /// trust gate. This is the only method that may do so; it exists solely
+    /// so two strangers can exchange fingerprints.
+    async fn open_pairing(&self, node_id: &str) -> anyhow::Result<Box<dyn MeshStream>>;
+
+    /// Take the inbound pairing receiver. Returns `None` if already taken.
+    fn inbound_pairing(&self) -> Option<tokio::sync::mpsc::Receiver<InboundPairing>>;
 }
