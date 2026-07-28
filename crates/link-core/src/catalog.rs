@@ -39,7 +39,8 @@ CREATE INDEX IF NOT EXISTS entries_hash  ON entries (content_hash);
 
 impl Catalog {
     pub fn open(path: &Path) -> Result<Self> {
-        let conn = if path == Path::new(":memory:") {
+        let in_memory = path == Path::new(":memory:");
+        let conn = if in_memory {
             Connection::open_in_memory()?
         } else {
             if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
@@ -47,6 +48,16 @@ impl Catalog {
             }
             Connection::open(path).with_context(|| format!("opening {}", path.display()))?
         };
+        if !in_memory {
+            // WAL lets readers proceed while a writer is active, and the busy
+            // timeout makes an overlapping writer wait rather than fail
+            // immediately. M2 has the sync session and agent API writing
+            // concurrently.
+            conn.pragma_update(None, "journal_mode", "WAL")
+                .context("enabling WAL journal mode")?;
+        }
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .context("setting busy timeout")?;
         conn.execute_batch(SCHEMA)
             .context("creating catalog schema")?;
         Ok(Self {
@@ -242,6 +253,24 @@ mod tests {
             .get("user/x", "k")
             .unwrap()
             .is_some());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn two_connections_can_write_the_same_catalog() {
+        let dir = std::env::temp_dir().join(format!("mnelink-cat-conc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("catalog.db");
+
+        let a = Catalog::open(&path).unwrap();
+        let b = Catalog::open(&path).unwrap();
+
+        a.upsert(&entry("mace/a", "from-a", 1)).unwrap();
+        b.upsert(&entry("mace/b", "from-b", 1)).unwrap();
+        a.upsert(&entry("mace/a2", "from-a2", 1)).unwrap();
+
+        assert!(a.get("mace/b", "from-b").unwrap().is_some());
+        assert!(b.get("mace/a", "from-a").unwrap().is_some());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

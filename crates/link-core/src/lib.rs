@@ -92,6 +92,7 @@ pub struct LinkNode {
     pub config: Config,
     pub identity: identity::Identity,
     pub trust: trust::TrustStore,
+    pub catalog: catalog::Catalog,
     pub blobs: blobs::BlobStore,
     pub mesh: iroh_adapter::IrohMesh,
 }
@@ -104,6 +105,7 @@ impl LinkNode {
 
         let identity = identity::Identity::load_or_create(&config.key_path())?;
         let trust = trust::TrustStore::load_or_default(&config.trust_path())?;
+        let catalog = catalog::Catalog::open(&config.catalog_path())?;
         let blobs = blobs::BlobStore::open(&config.blob_path()).await?;
         let mesh = iroh_adapter::IrohMesh::spawn(&identity, trust.clone(), blobs.clone()).await?;
 
@@ -117,6 +119,7 @@ impl LinkNode {
             config,
             identity,
             trust,
+            catalog,
             blobs,
             mesh,
         })

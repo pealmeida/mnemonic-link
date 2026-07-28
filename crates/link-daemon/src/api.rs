@@ -6,7 +6,6 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use link_core::catalog::Catalog;
 use link_core::LinkNode;
 use link_types::{MdceEntry, Visibility};
 use serde::Deserialize;
@@ -59,8 +58,7 @@ async fn push_context(State(state): State<ApiState>, Json(req): Json<PushRequest
 }
 
 async fn push_context_inner(node: &LinkNode, req: PushRequest) -> Result<MdceEntry> {
-    let catalog = Catalog::open(&node.config.catalog_path())?;
-    let previous = catalog.get(&req.scope, &req.key)?;
+    let previous = node.catalog.get(&req.scope, &req.key)?;
     let vector_clock = previous
         .as_ref()
         .map(|entry| entry.vector_clock + 1)
@@ -93,7 +91,7 @@ async fn push_context_inner(node: &LinkNode, req: PushRequest) -> Result<MdceEnt
         derived_from: None,
         deleted: false,
     };
-    catalog.upsert(&entry)?;
+    node.catalog.upsert(&entry)?;
     Ok(entry)
 }
 
