@@ -7,7 +7,12 @@
 //! explicit local confirmation.
 
 use anyhow::{Context, Result};
+use link_types::TrustedPeer;
 use serde::{Deserialize, Serialize};
+
+use crate::identity::fingerprint_of_str;
+use crate::transport::{InboundPairing, MeshTransport};
+use crate::LinkNode;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -31,6 +36,88 @@ pub fn encode(msg: &PairMessage) -> Vec<u8> {
 pub fn decode(bytes: &[u8]) -> Result<PairMessage> {
     let text = std::str::from_utf8(bytes).context("pairing message was not utf-8")?;
     serde_json::from_str(text.trim_end()).context("malformed pairing message")
+}
+
+/// Initiator half. Confirms locally first, then dials, so a typo'd NodeId
+/// never even opens a connection.
+pub async fn initiate(
+    node: &LinkNode,
+    target: &str,
+    alias: &str,
+    confirm: impl FnOnce(&str) -> bool,
+) -> Result<Option<TrustedPeer>> {
+    let fingerprint = fingerprint_of_str(target)?;
+    if !confirm(&fingerprint) {
+        return Ok(None);
+    }
+
+    let mut stream = node.mesh.open_pairing(target).await?;
+    stream
+        .send(&encode(&PairMessage::Hello {
+            node_id: node.identity.node_id_string(),
+            alias: alias.to_string(),
+        }))
+        .await?;
+
+    let Some(bytes) = stream.recv().await? else {
+        anyhow::bail!("peer closed the pairing stream without answering");
+    };
+    match decode(&bytes)? {
+        PairMessage::Accept { node_id, alias } => {
+            if node_id != target {
+                anyhow::bail!("peer answered with a different NodeId than we dialed");
+            }
+            Ok(Some(node.trust.add(node_id, alias)?))
+        }
+        PairMessage::Reject => Ok(None),
+        PairMessage::Hello { .. } => anyhow::bail!("peer replied Hello to a Hello"),
+    }
+}
+
+/// Responder half. `confirm` is handed the initiator's fingerprint and the
+/// alias it announced.
+pub async fn respond(
+    node: &LinkNode,
+    inbound: InboundPairing,
+    alias: &str,
+    confirm: impl FnOnce(&str, &str) -> bool,
+) -> Result<Option<TrustedPeer>> {
+    let InboundPairing {
+        node_id,
+        mut stream,
+    } = inbound;
+
+    let Some(bytes) = stream.recv().await? else {
+        anyhow::bail!("pairing stream closed before Hello");
+    };
+    let PairMessage::Hello {
+        node_id: claimed,
+        alias: peer_alias,
+    } = decode(&bytes)?
+    else {
+        anyhow::bail!("expected Hello as the first pairing message");
+    };
+
+    // The authenticated identity is the QUIC remote id, never the claim in
+    // the payload. A mismatch means the peer is lying about who it is.
+    if claimed != node_id {
+        anyhow::bail!("pairing Hello claimed a NodeId that is not the connection's");
+    }
+
+    let fingerprint = fingerprint_of_str(&node_id)?;
+    if !confirm(&fingerprint, &peer_alias) {
+        stream.send(&encode(&PairMessage::Reject)).await?;
+        return Ok(None);
+    }
+
+    let peer = node.trust.add(node_id, peer_alias)?;
+    stream
+        .send(&encode(&PairMessage::Accept {
+            node_id: node.identity.node_id_string(),
+            alias: alias.to_string(),
+        }))
+        .await?;
+    Ok(Some(peer))
 }
 
 #[cfg(test)]

@@ -62,3 +62,53 @@ async fn non_pairing_alpn_is_still_dropped_when_untrusted() -> Result<()> {
     b.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn both_sides_confirming_pairs_both_trust_stores() -> Result<()> {
+    let (root, _cleanup) = common::temp_root();
+    let a = LinkNode::start(Config::at(root.join("a"))).await?;
+    let b = LinkNode::start(Config::at(root.join("b"))).await?;
+    common::wait_for_peer(&a, &b.identity.node_id_string()).await?;
+
+    let mut inbound = b.mesh.inbound_pairing().unwrap();
+    let b_id = b.identity.node_id_string();
+    let responder = tokio::spawn(async move {
+        let req = inbound.recv().await.expect("pairing request");
+        link_core::pairing::respond(&b, req, "node-b", |_fp, _alias| true).await
+    });
+
+    let paired = link_core::pairing::initiate(&a, &b_id, "node-a", |_fp| true).await?;
+    let peer = paired.expect("initiator should have paired");
+    assert_eq!(peer.node_id, b_id);
+    assert!(a.trust.is_trusted(&b_id));
+
+    let responder_peer = responder.await??.expect("responder should have paired");
+    assert_eq!(responder_peer.node_id, a.identity.node_id_string());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_responder_refusal_leaves_both_trust_stores_empty() -> Result<()> {
+    let (root, _cleanup) = common::temp_root();
+    let a = LinkNode::start(Config::at(root.join("a"))).await?;
+    let b = LinkNode::start(Config::at(root.join("b"))).await?;
+    common::wait_for_peer(&a, &b.identity.node_id_string()).await?;
+
+    let mut inbound = b.mesh.inbound_pairing().unwrap();
+    let b_id = b.identity.node_id_string();
+    let a_id = a.identity.node_id_string();
+    let responder = tokio::spawn(async move {
+        let req = inbound.recv().await.expect("pairing request");
+        let out = link_core::pairing::respond(&b, req, "node-b", |_fp, _alias| false).await;
+        (out, b)
+    });
+
+    let paired = link_core::pairing::initiate(&a, &b_id, "node-a", |_fp| true).await?;
+    assert!(paired.is_none(), "initiator must not pair after a refusal");
+    assert!(!a.trust.is_trusted(&b_id));
+
+    let (out, b) = responder.await?;
+    assert!(out?.is_none());
+    assert!(!b.trust.is_trusted(&a_id), "refusal must not write trust");
+    Ok(())
+}

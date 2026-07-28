@@ -13,10 +13,9 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use link_core::discovery::DiscoveryEvent;
-use link_core::identity::fingerprint_of_str;
 use link_core::transport::MeshTransport;
 use link_core::{Config, LinkNode};
 
@@ -41,11 +40,14 @@ enum Command {
         #[arg(long)]
         watch: bool,
     },
-    /// Trust a device by NodeId (M1 will replace this with a mutual
-    /// confirmation handshake; for M0 this is a manual local grant).
+    /// Pair with another device. Both sides must confirm the fingerprint.
     Pair {
-        node_id: String,
-        /// Human alias for the device, e.g. "MacBook Air".
+        /// NodeId to pair with. Omit with --listen to wait for a request.
+        node_id: Option<String>,
+        /// Wait for an inbound pairing request instead of initiating one.
+        #[arg(long)]
+        listen: bool,
+        /// Human alias to announce for THIS device.
         #[arg(long, default_value = "unnamed-device")]
         alias: String,
     },
@@ -129,15 +131,50 @@ async fn main() -> Result<()> {
             node.shutdown().await?;
         }
 
-        Command::Pair { node_id, alias } => {
-            // M0: local one-sided grant. M1 replaces this with a mutual
-            // fingerprint-confirmation handshake over a pairing ALPN.
+        Command::Pair {
+            node_id,
+            listen,
+            alias,
+        } => {
             let node = LinkNode::start(config).await?;
-            let peer = node.trust.add(node_id.clone(), alias)?;
-            if let Ok(fp) = fingerprint_of_str(&peer.node_id) {
-                println!("verify on the other device that its fingerprint is: {fp}");
+            if listen {
+                let mut inbound = node
+                    .mesh
+                    .inbound_pairing()
+                    .context("pairing receiver already taken")?;
+                println!("this device: {}", node.identity.fingerprint());
+                println!("waiting for a pairing request - ctrl-c to stop\n");
+                let req = tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        node.shutdown().await?;
+                        return Ok(());
+                    }
+                    req = inbound.recv() => req.context("pairing channel closed")?,
+                };
+                match link_core::pairing::respond(&node, req, &alias, |fp, peer_alias| {
+                    prompt_yes_no(&format!(
+                        "pair with \"{peer_alias}\"?\n  its fingerprint: {fp}\n  \
+                         confirm this matches the other device's screen"
+                    ))
+                })
+                .await?
+                {
+                    Some(peer) => println!("paired: {} as \"{}\"", peer.node_id, peer.alias),
+                    None => println!("pairing refused"),
+                }
+            } else {
+                let target = node_id.context("provide a NodeId, or use --listen")?;
+                match link_core::pairing::initiate(&node, &target, &alias, |fp| {
+                    prompt_yes_no(&format!(
+                        "pair with {fp}?\n  confirm this matches the other device's screen"
+                    ))
+                })
+                .await?
+                {
+                    Some(peer) => println!("paired: {} as \"{}\"", peer.node_id, peer.alias),
+                    None => println!("pairing refused"),
+                }
             }
-            println!("paired: {} as \"{}\"", peer.node_id, peer.alias);
             node.shutdown().await?;
         }
 
@@ -166,4 +203,16 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn prompt_yes_no(question: &str) -> bool {
+    use std::io::{BufRead, Write};
+
+    print!("{question} [y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    if std::io::stdin().lock().read_line(&mut line).is_err() {
+        return false;
+    }
+    matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
