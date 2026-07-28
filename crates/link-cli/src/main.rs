@@ -16,8 +16,10 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use link_core::discovery::DiscoveryEvent;
+use link_core::tailnet::TailnetAvailability;
 use link_core::transport::MeshTransport;
 use link_core::{Config, LinkNode};
+use link_types::DiscoverySource;
 
 #[derive(Parser)]
 #[command(name = "link", version, about = "MneLINK developer CLI")]
@@ -73,6 +75,11 @@ enum Command {
         #[command(subcommand)]
         action: TrustAction,
     },
+    /// Inspect and control the Tailscale bridge.
+    Tailnet {
+        #[command(subcommand)]
+        action: TailnetAction,
+    },
 }
 
 #[derive(Subcommand)]
@@ -81,6 +88,16 @@ enum TrustAction {
     List,
     /// Revoke trust for a NodeId.
     Remove { node_id: String },
+}
+
+#[derive(Subcommand)]
+enum TailnetAction {
+    /// Show whether a tailnet is present and whether the bridge is on.
+    Status,
+    /// Start discovering and reaching peers over the tailnet.
+    Enable,
+    /// Stop. Closes the beacon and withdraws tailnet addresses.
+    Disable,
 }
 
 #[tokio::main]
@@ -124,7 +141,13 @@ async fn main() -> Result<()> {
                         ev = events.recv() => match ev {
                             Ok(DiscoveryEvent::Seen(p)) => {
                                 let trusted = if node.trust.is_trusted(&p.node_id) { "trusted" } else { "unpaired" };
-                                println!("SEEN    {}  [{}]  {}", p.node_id, trusted, p.addrs.join(", "));
+                                println!(
+                                    "SEEN    {}  [{}]  {}  via {}",
+                                    p.node_id,
+                                    trusted,
+                                    p.addrs.join(", "),
+                                    discovery_source_name(p.source)
+                                );
                             }
                             Ok(DiscoveryEvent::Expired { node_id }) => {
                                 println!("EXPIRED {node_id}");
@@ -146,7 +169,13 @@ async fn main() -> Result<()> {
                     } else {
                         "unpaired"
                     };
-                    println!("{}  [{}]  {}", p.node_id, trusted, p.addrs.join(", "));
+                    println!(
+                        "{}  [{}]  {}  via {}",
+                        p.node_id,
+                        trusted,
+                        p.addrs.join(", "),
+                        discovery_source_name(p.source)
+                    );
                 }
             }
             node.shutdown().await?;
@@ -243,9 +272,49 @@ async fn main() -> Result<()> {
             }
             node.shutdown().await?;
         }
+
+        Command::Tailnet { action } => {
+            let node = LinkNode::start(config).await?;
+            match action {
+                TailnetAction::Status => match node.tailnet.availability().await {
+                    TailnetAvailability::NotInstalled => {
+                        println!("Tailscale is not installed on this device.");
+                        println!("Install it from https://tailscale.com/download to reach devices on other networks.");
+                    }
+                    TailnetAvailability::Inactive { reason } => {
+                        println!("Tailscale is installed but not ready ({reason}).");
+                        println!("Run `tailscale up` and log in, then try again.");
+                    }
+                    TailnetAvailability::Available { peers } => {
+                        let on = node.tailnet.is_enabled().await;
+                        println!(
+                            "Tailscale is running with {peers} online device(s). Bridge is {}.",
+                            if on { "ON" } else { "OFF" }
+                        );
+                    }
+                },
+                TailnetAction::Enable => {
+                    node.tailnet.enable().await?;
+                    println!("Tailnet bridge enabled. Peers on your tailnet will appear in `link peers`.");
+                }
+                TailnetAction::Disable => {
+                    node.tailnet.disable().await;
+                    println!("Tailnet bridge disabled.");
+                }
+            }
+            node.shutdown().await?;
+        }
     }
 
     Ok(())
+}
+
+fn discovery_source_name(source: DiscoverySource) -> &'static str {
+    match source {
+        DiscoverySource::Mdns => "lan",
+        DiscoverySource::Manual => "manual",
+        DiscoverySource::Tailnet => "tailnet",
+    }
 }
 
 fn post_push(scope: &str, key: &str, text: &str) -> Result<String> {

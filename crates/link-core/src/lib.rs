@@ -48,6 +48,8 @@ pub mod alpn {
 pub struct Config {
     /// Root data directory (keys, trust store, catalog db, blob store).
     pub data_dir: PathBuf,
+    /// Human-readable local alias advertised by the tailnet beacon.
+    pub alias: Option<String>,
 }
 
 impl Config {
@@ -58,6 +60,7 @@ impl Config {
             .context("could not resolve a platform data directory")?;
         Ok(Self {
             data_dir: dirs.data_dir().to_path_buf(),
+            alias: None,
         })
     }
 
@@ -66,6 +69,7 @@ impl Config {
     pub fn at(data_dir: impl Into<PathBuf>) -> Self {
         Self {
             data_dir: data_dir.into(),
+            alias: None,
         }
     }
 
@@ -97,6 +101,7 @@ pub struct LinkNode {
     pub catalog: catalog::Catalog,
     pub blobs: blobs::BlobStore,
     pub mesh: iroh_adapter::IrohMesh,
+    pub tailnet: std::sync::Arc<tailnet::TailnetBridge>,
 }
 
 impl LinkNode {
@@ -110,6 +115,21 @@ impl LinkNode {
         let catalog = catalog::Catalog::open(&config.catalog_path())?;
         let blobs = blobs::BlobStore::open(&config.blob_path()).await?;
         let mesh = iroh_adapter::IrohMesh::spawn(&identity, trust.clone(), blobs.clone()).await?;
+        let quic_port = mesh.bound_quic_port().unwrap_or(0);
+        let tailnet = std::sync::Arc::new(tailnet::TailnetBridge::new(
+            std::sync::Arc::new(tailnet::status::TailscaleCli::discover()),
+            mesh.address_sink(),
+            tailnet::beacon::BeaconIdentity {
+                endpoint_id: identity.node_id_string(),
+                alias: config
+                    .alias
+                    .clone()
+                    .unwrap_or_else(|| "unnamed-device".into()),
+                fingerprint: identity.fingerprint(),
+                // Filled in by the bridge once it knows our tailnet address.
+                quic_addrs: vec![format!("0.0.0.0:{quic_port}")],
+            },
+        ));
 
         tracing::info!(
             node_id = %identity.node_id_string(),
@@ -124,15 +144,22 @@ impl LinkNode {
             catalog,
             blobs,
             mesh,
+            tailnet,
         })
     }
 
     /// Gracefully shut down the transport and blob store.
     pub async fn shutdown(self) -> Result<()> {
-        let Self { mesh, blobs, .. } = self;
+        let Self {
+            mesh,
+            blobs,
+            tailnet,
+            ..
+        } = self;
         // The mesh owns the blob protocol's store clone. Its shutdown first
         // stops the accept task and protocol, releasing that clone before the
         // application store actor is told to exit.
+        tailnet.disable().await;
         mesh.shutdown().await?;
 
         match tokio::time::timeout(BLOB_STORE_SHUTDOWN_TIMEOUT, blobs.shutdown()).await {

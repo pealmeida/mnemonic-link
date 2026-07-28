@@ -8,6 +8,7 @@ use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Response};
 use axum::Json;
 use link_core::identity::fingerprint_of_str;
+use link_core::tailnet::TailnetBridge;
 use link_core::transport::MeshTransport;
 use link_core::LinkNode;
 use link_types::{MdceEntry, Visibility};
@@ -19,6 +20,7 @@ use crate::views::{to_view, MdceEntryView};
 #[derive(Clone)]
 pub struct ApiState {
     pub node: Arc<LinkNode>,
+    pub tailnet: Arc<TailnetBridge>,
     pub events: Events,
     settings: Arc<Mutex<Settings>>,
     api_url: String,
@@ -28,6 +30,7 @@ pub struct ApiState {
 impl ApiState {
     pub fn new(node: Arc<LinkNode>, api_port: u16, alias: String) -> Self {
         Self {
+            tailnet: node.tailnet.clone(),
             node,
             events: Events::new(),
             settings: Arc::new(Mutex::new(Settings::default())),
@@ -42,6 +45,9 @@ struct Settings {
     sync_catalog: bool,
     watch_folder: bool,
     auto_accept_safe: bool,
+    /// Reach peers over the user's Tailscale network. Off until the user
+    /// turns it on: widening reachability is a deliberate act.
+    tailnet_enabled: bool,
 }
 
 impl Default for Settings {
@@ -50,6 +56,7 @@ impl Default for Settings {
             sync_catalog: true,
             watch_folder: false,
             auto_accept_safe: false,
+            tailnet_enabled: false,
         }
     }
 }
@@ -127,6 +134,7 @@ const UI_COMMANDS: &[&str] = &[
     "query_catalog",
     "list_grants",
     "get_settings",
+    "tailnet_status",
     "set_setting",
     "pair_device",
     "unpair_device",
@@ -151,7 +159,7 @@ fn scope_is_pushable(scope: &str) -> bool {
 pub fn router(state: ApiState) -> axum::Router {
     use axum::routing::{get, post};
 
-    debug_assert_eq!(ui_routes().len(), 13, "every UI command must be routed");
+    debug_assert_eq!(ui_routes().len(), 14, "every UI command must be routed");
     axum::Router::new()
         .route("/", axum::routing::get(serve_ui))
         .route("/v1/context/push", post(push_context))
@@ -162,6 +170,7 @@ pub fn router(state: ApiState) -> axum::Router {
         .route("/v1/ui/query_catalog", get(query_catalog))
         .route("/v1/ui/list_grants", get(list_grants))
         .route("/v1/ui/get_settings", get(get_settings))
+        .route("/v1/ui/tailnet_status", get(tailnet_status))
         .route("/v1/ui/set_setting", post(set_setting))
         .route("/v1/ui/pair_device", post(pair_device))
         .route("/v1/ui/unpair_device", post(unpair_device))
@@ -304,18 +313,53 @@ async fn get_settings(State(state): State<ApiState>) -> Json<Settings> {
     Json(state.settings.lock().unwrap().clone())
 }
 
+/// What the Settings pane shows about the bridge.
+async fn tailnet_status(State(state): State<ApiState>) -> Json<serde_json::Value> {
+    let availability = state.tailnet.availability().await;
+    let enabled = state.tailnet.is_enabled().await;
+    Json(serde_json::json!({
+        "availability": availability,
+        "enabled": enabled,
+    }))
+}
+
 async fn set_setting(
     State(state): State<ApiState>,
     Json(req): Json<SetSettingRequest>,
-) -> Result<Json<bool>, Response> {
-    let mut settings = state.settings.lock().unwrap();
-    match req.key.as_str() {
-        "sync_catalog" => settings.sync_catalog = req.value,
-        "watch_folder" => settings.watch_folder = req.value,
-        "auto_accept_safe" => settings.auto_accept_safe = req.value,
-        _ => return Err(StatusCode::BAD_REQUEST.into_response()),
+) -> Response {
+    let tailnet_enable = {
+        let mut settings = state.settings.lock().unwrap();
+        match req.key.as_str() {
+            "sync_catalog" => {
+                settings.sync_catalog = req.value;
+                None
+            }
+            "watch_folder" => {
+                settings.watch_folder = req.value;
+                None
+            }
+            "auto_accept_safe" => {
+                settings.auto_accept_safe = req.value;
+                None
+            }
+            "tailnet_enabled" => {
+                settings.tailnet_enabled = req.value;
+                Some(req.value)
+            }
+            _ => return StatusCode::BAD_REQUEST.into_response(),
+        }
+    };
+
+    if let Some(enable) = tailnet_enable {
+        if enable {
+            if let Err(err) = state.tailnet.enable().await {
+                return (StatusCode::BAD_REQUEST, err.to_string()).into_response();
+            }
+        } else {
+            state.tailnet.disable().await;
+        }
     }
-    Ok(Json(req.value))
+    Json(req.value).into_response()
 }
 
 async fn pair_device(
@@ -497,6 +541,7 @@ mod tests {
             "query_catalog",
             "list_grants",
             "get_settings",
+            "tailnet_status",
             "set_setting",
             "pair_device",
             "unpair_device",
@@ -511,5 +556,11 @@ mod tests {
                 "UI_CONTRACT.md lists `{command}` but no route serves it"
             );
         }
+    }
+
+    #[test]
+    fn tailnet_is_off_by_default() {
+        // Detecting a tailnet must never mean using it.
+        assert!(!Settings::default().tailnet_enabled);
     }
 }

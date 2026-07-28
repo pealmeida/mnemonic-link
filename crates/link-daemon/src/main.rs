@@ -16,8 +16,10 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use link_core::discovery::DiscoveryEvent;
+use link_core::tailnet::sweep::SweepOutcome;
 use link_core::transport::MeshTransport;
 use link_core::{Config, LinkNode};
+use link_types::{DiscoverySource, PeerInfo};
 
 struct DaemonArgs {
     data_dir: Option<PathBuf>,
@@ -81,11 +83,36 @@ async fn main() -> Result<()> {
             "INSECURE DEMO MODE: pairing requests are accepted without fingerprint confirmation; use only for local demos, never on a real device"
         );
     }
-    let config = args
+    let mut config = args
         .data_dir
         .map(Config::at)
         .unwrap_or(Config::default_dirs()?);
+    config.alias = Some(args.alias.clone());
     let node = Arc::new(LinkNode::start(config).await?);
+    // Tailnet peers must appear in the same device list as LAN peers.
+    let discovery = node.mesh.mesh_discovery();
+    node.tailnet
+        .on_outcome(Arc::new(move |outcome| {
+            let discovery = discovery.clone();
+            tokio::spawn(async move {
+                match outcome {
+                    SweepOutcome::Seen(identity, ip) => {
+                        discovery
+                            .record_tailnet_peer(PeerInfo {
+                                node_id: identity.endpoint_id,
+                                addrs: identity.quic_addrs,
+                                source: DiscoverySource::Tailnet,
+                            })
+                            .await;
+                        tracing::debug!(%ip, "tailnet peer seen");
+                    }
+                    SweepOutcome::Expired(node_id) => {
+                        discovery.expire_peer(&node_id).await;
+                    }
+                }
+            });
+        }))
+        .await;
     tracing::info!(
         fingerprint = %node.identity.fingerprint(),
         "daemon up — pair this device using the id above"
