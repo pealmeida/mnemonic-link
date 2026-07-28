@@ -7,6 +7,7 @@
 //! "fixing" call sites elsewhere.
 
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -162,6 +163,7 @@ impl MeshTransport for IrohMesh {
         Ok(Box::new(IrohStream {
             send,
             recv,
+            frames: FrameReader::default(),
             _conn: Some(conn),
         }))
     }
@@ -185,6 +187,7 @@ impl MeshTransport for IrohMesh {
         Ok(Box::new(IrohStream {
             send,
             recv,
+            frames: FrameReader::default(),
             _conn: Some(conn),
         }))
     }
@@ -255,6 +258,7 @@ fn spawn_accept_loop(
                         stream: Box::new(IrohStream {
                             send,
                             recv,
+                            frames: FrameReader::default(),
                             _conn: Some(conn),
                         }),
                     };
@@ -286,6 +290,7 @@ fn spawn_accept_loop(
                         stream: Box::new(IrohStream {
                             send,
                             recv,
+                            frames: FrameReader::default(),
                             _conn: Some(conn),
                         }),
                     };
@@ -396,8 +401,44 @@ impl Discovery for MeshDiscovery {
 struct IrohStream {
     send: iroh::endpoint::SendStream,
     recv: iroh::endpoint::RecvStream,
+    frames: FrameReader,
     _conn: Option<iroh::endpoint::Connection>,
 }
+
+/// Incrementally reassembles the newline-delimited messages carried on a
+/// QUIC byte stream. A read boundary is not a protocol message boundary.
+#[derive(Default)]
+struct FrameReader {
+    partial: Vec<u8>,
+    ready: VecDeque<Vec<u8>>,
+}
+
+impl FrameReader {
+    fn push(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
+        self.partial.extend_from_slice(bytes);
+        let mut frames = Vec::new();
+        while let Some(end) = self.partial.iter().position(|byte| *byte == b'\n') {
+            let frame = self.partial.drain(..end).collect();
+            self.partial.drain(..1);
+            frames.push(frame);
+        }
+        frames
+    }
+
+    fn pop(&mut self) -> Option<Vec<u8>> {
+        self.ready.pop_front()
+    }
+
+    fn buffered_len(&self) -> usize {
+        self.partial.len()
+    }
+
+    fn queue(&mut self, frames: Vec<Vec<u8>>) {
+        self.ready.extend(frames);
+    }
+}
+
+const MAX_INCOMPLETE_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
 #[async_trait]
 impl MeshStream for IrohStream {
@@ -406,13 +447,26 @@ impl MeshStream for IrohStream {
     }
 
     async fn recv(&mut self) -> Result<Option<Vec<u8>>> {
-        let mut buf = vec![0u8; 64 * 1024];
-        match self.recv.read(&mut buf).await.context("stream read")? {
-            Some(n) => {
-                buf.truncate(n);
-                Ok(Some(buf))
+        if let Some(frame) = self.frames.pop() {
+            return Ok(Some(frame));
+        }
+
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            match self.recv.read(&mut buf).await.context("stream read")? {
+                Some(n) => {
+                    let frames = self.frames.push(&buf[..n]);
+                    self.frames.queue(frames);
+                    if self.frames.buffered_len() > MAX_INCOMPLETE_FRAME_BYTES {
+                        bail!("incomplete newline-framed message exceeds {MAX_INCOMPLETE_FRAME_BYTES} bytes");
+                    }
+                    if let Some(frame) = self.frames.pop() {
+                        return Ok(Some(frame));
+                    }
+                }
+                None if self.frames.buffered_len() == 0 => return Ok(None),
+                None => bail!("stream ended with an incomplete newline-framed message"),
             }
-            None => Ok(None),
         }
     }
 
@@ -458,5 +512,26 @@ mod tests {
         let mut known = HashMap::new();
         assert!(should_emit(&mut known, &peer(&["1.2.3.4:1"])));
         assert!(should_emit(&mut known, &peer(&["1.2.3.4:1", "5.6.7.8:2"])));
+    }
+
+    #[test]
+    fn frames_split_across_reads_are_reassembled() {
+        let mut r = FrameReader::default();
+        assert!(r.push(b"{\"a\":1").is_empty());
+        assert_eq!(r.push(b"23}\n"), vec![b"{\"a\":123}".to_vec()]);
+    }
+
+    #[test]
+    fn two_frames_in_one_read_both_emerge() {
+        let mut r = FrameReader::default();
+        assert_eq!(r.push(b"one\ntwo\n"), vec![b"one".to_vec(), b"two".to_vec()]);
+    }
+
+    #[test]
+    fn a_trailing_partial_frame_is_held_until_complete() {
+        let mut r = FrameReader::default();
+        assert_eq!(r.push(b"done\npart"), vec![b"done".to_vec()]);
+        assert!(r.push(b"ial").is_empty());
+        assert_eq!(r.push(b"\n"), vec![b"partial".to_vec()]);
     }
 }

@@ -21,8 +21,11 @@ pub struct InboundOffer {
     pub stream: Box<dyn MeshStream>,
 }
 
-/// A bidirectional byte stream to a trusted peer, opened under a given
-/// ALPN (see `crate::alpn`).
+/// A bidirectional newline-framed message stream to a trusted peer, opened
+/// under a given ALPN (see `crate::alpn`). `send` writes bytes supplied by the
+/// caller, which must include a trailing newline; `recv` returns exactly one
+/// complete message without that delimiter, reassembling arbitrary QUIC read
+/// boundaries along the way.
 #[async_trait]
 pub trait MeshStream: Send {
     async fn send(&mut self, data: &[u8]) -> anyhow::Result<()>;
