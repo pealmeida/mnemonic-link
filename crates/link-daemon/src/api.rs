@@ -14,10 +14,12 @@ use link_types::{MdceEntry, Visibility};
 use serde::{Deserialize, Serialize};
 
 use crate::views::{to_view, MdceEntryView};
+use crate::events::{self, Events, UiEvent};
 
 #[derive(Clone)]
 pub struct ApiState {
     pub node: Arc<LinkNode>,
+    pub events: Events,
     settings: Arc<Mutex<Settings>>,
 }
 
@@ -25,6 +27,7 @@ impl ApiState {
     pub fn new(node: Arc<LinkNode>) -> Self {
         Self {
             node,
+            events: Events::new(),
             settings: Arc::new(Mutex::new(Settings::default())),
         }
     }
@@ -133,6 +136,7 @@ pub fn router(state: ApiState) -> axum::Router {
 
     axum::Router::new()
         .route("/v1/context/push", post(push_context))
+        .route("/v1/events", axum::routing::get(next_event))
         .route("/v1/ui/get_identity", get(get_identity))
         .route("/v1/ui/list_peers", get(list_peers))
         .route("/v1/ui/list_providers", get(list_providers))
@@ -163,8 +167,18 @@ async fn push_context(State(state): State<ApiState>, Json(req): Json<PushRequest
     }
 
     match push_context_inner(&state.node, req).await {
-        Ok(entry) => (StatusCode::OK, Json(entry)).into_response(),
+        Ok(entry) => {
+            state.events.emit(UiEvent::Catalog);
+            (StatusCode::OK, Json(entry)).into_response()
+        }
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+async fn next_event(State(state): State<ApiState>) -> Response {
+    match events::next_frame(state.events, std::time::Duration::from_secs(20)).await {
+        Some(frame) => (StatusCode::OK, [("content-type", "application/json")], frame).into_response(),
+        None => StatusCode::NO_CONTENT.into_response(),
     }
 }
 
@@ -283,11 +297,12 @@ async fn pair_device(
     State(state): State<ApiState>,
     Json(req): Json<PairRequest>,
 ) -> Result<Json<link_types::TrustedPeer>, Response> {
-    link_core::pairing::initiate(&state.node, &req.node_id, &req.alias, |_| true)
+    let peer = link_core::pairing::initiate(&state.node, &req.node_id, &req.alias, |_| true)
         .await
         .map_err(internal_error)?
-        .map(Json)
-        .ok_or_else(|| StatusCode::CONFLICT.into_response())
+        .ok_or_else(|| StatusCode::CONFLICT.into_response())?;
+    state.events.emit(UiEvent::Peers);
+    Ok(Json(peer))
 }
 
 async fn unpair_device(
@@ -295,6 +310,7 @@ async fn unpair_device(
     Json(req): Json<UnpairRequest>,
 ) -> Result<StatusCode, Response> {
     state.node.trust.remove(&req.node_id).map_err(internal_error)?;
+    state.events.emit(UiEvent::Peers);
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -8,6 +8,7 @@
 //!     /v1/context/*, /v1/blobs/*, WebSocket broadcast)
 
 mod api;
+mod events;
 mod views;
 
 use std::sync::Arc;
