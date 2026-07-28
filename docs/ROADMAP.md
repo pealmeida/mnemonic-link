@@ -93,14 +93,25 @@ one tailnet, discover each other, pair with fingerprint confirmation,
 transfer a file, and converge their catalogs; a `private` entry still never
 crosses; an unpaired tailnet member is refused at both accept and dial.
 
-## M6 — Provider path & vault connector
+## M6 — Provider path & vault connector — **built, not shipped in v1**
+
+**Status:** implemented and tested, deliberately out of the first release.
+Obsidian and Sovereign Vault integrations are not v1 work.
+
+Nothing here is Obsidian- or Sovereign-Vault-specific: `link-vault` reads
+any folder of markdown, and the provider path is generic. The connector is
+**inert without a `vaults.json`**, which is not created by default, so a v1
+build runs none of this unless a user writes that file deliberately.
 
 - `ProviderRegistry`: manifests plus hashed tokens, one `authorize`
   function deciding scope ownership and ceiling.
 - `POST /v1/providers/register`; `X-Provider-Token` on context pushes.
-- `link-vault`: a read-only markdown-folder connector serving Obsidian,
-  polling for changes and reading two frontmatter keys.
+- `link-vault`: a read-only markdown-folder connector, polling for changes
+  and reading two frontmatter keys.
 - Unclassified folders share nothing, and `vault_status` says so.
+
+**Before this ships**, provider registration needs the approval flow it
+currently lacks — see "Known gap" below.
 
 **Accepted when:** an Obsidian vault is connected, notes in classified
 folders appear in the catalog at their clamped visibility, notes in
@@ -108,8 +119,37 @@ unclassified folders produce no entry at all, frontmatter can lower but
 never raise a note's visibility, and the mutation test on the unclassified
 default fails when that default is flipped.
 
-## Out of scope for v1 (unchanged from PRD)
+## Out of scope for v1
 
+- **Obsidian integration.** No plugin, and no supported flow for connecting
+  a vault: doing so means hand-writing `vaults.json` and restarting the
+  daemon. The engine exists (M6); the product surface does not.
+- **Sovereign Vault integration.** Never built. Note for whoever picks this
+  up: Sovereign Vault is a *secrets* vault — encrypted API keys with
+  human-in-the-loop approval — not the document collection `PROVIDER_API.md`
+  imagines in its `vault/health/exams` examples. Syncing secrets across a
+  mesh is a materially different risk from syncing notes, and that
+  assumption should be re-examined rather than inherited.
 - A MneLINK-operated internet relay, or NAT hole-punching through one.
   Cross-network reach comes from the user's own overlay instead (M5, ADR-10).
 - Hierarchical permissions beyond visibility + per-device consent grants.
+
+## Known gap — provider registration has no approval step
+
+`POST /v1/providers/register` issues a token to any local process that asks.
+Registration is idempotent per `provider_id`, so a local script can
+re-register an existing provider, which rotates its token — breaking the
+real one — and replaces its manifest. Entries it then pushes are attributed
+to that provider in the UI.
+
+`PROVIDER_API.md` §1 calls loosening a ceiling "a deliberate, auditable
+act". It is currently neither. Compare pairing a *device*, which requires
+mutual fingerprint confirmation on both screens, against granting a *local
+process* authority over a `vault/*` namespace, which requires nothing.
+
+This does not affect a v1 build in practice, since no provider registers
+without a `vaults.json`. It must be closed before any provider integration
+ships. The designed fix is a pending-approval flow mirroring pairing:
+registration returns `202` with a request id, the token is issued only on
+approval, and re-registration always re-prompts with a diff of what
+changed.
