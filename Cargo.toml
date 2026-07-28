@@ -6,6 +6,7 @@ members = [
     "crates/link-cli",
     "crates/link-daemon",
     "crates/link-app",
+    "crates/link-vault",
 ]
 
 [workspace.package]
@@ -40,6 +41,7 @@ rand = "0.8"
 blake3 = "1"
 subtle = "2"
 hex = "0.4"
+walkdir = "2"
 
 # -- Catalog persistence (ADR-7: SQLite from day one) --
 # `bundled` compiles SQLite from source, so there is no system libsqlite3
@@ -55,3 +57,4 @@ clap = { version = "4", features = ["derive"] }
 # -- Internal crates --
 link-types = { path = "crates/link-types" }
 link-core = { path = "crates/link-core" }
+link-vault = { path = "crates/link-vault" }
