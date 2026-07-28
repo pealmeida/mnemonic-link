@@ -6,4 +6,6 @@
 pub mod api;
 #[allow(clippy::new_without_default)]
 pub mod events;
+pub mod pairing_queue;
+pub mod settings;
 pub mod views;

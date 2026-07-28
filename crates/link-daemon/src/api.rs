@@ -14,6 +14,7 @@ use link_core::LinkNode;
 use serde::{Deserialize, Serialize};
 
 use crate::events::{self, Events, UiEvent};
+use crate::settings::Settings;
 use crate::views::{to_view, MdceEntryView};
 
 #[derive(Clone)]
@@ -24,6 +25,7 @@ pub struct ApiState {
     vaults: Arc<tokio::sync::RwLock<Vec<(String, link_vault::SyncReport)>>>,
     pub events: Events,
     settings: Arc<Mutex<Settings>>,
+    settings_path: std::path::PathBuf,
     api_url: String,
     alias: String,
 }
@@ -36,36 +38,17 @@ impl ApiState {
         api_port: u16,
         alias: String,
     ) -> Self {
+        let settings_path = node.config.settings_path();
         Self {
             tailnet: node.tailnet.clone(),
             providers,
             vaults,
             node,
             events: Events::new(),
-            settings: Arc::new(Mutex::new(Settings::default())),
+            settings: Arc::new(Mutex::new(Settings::load_or_default(&settings_path))),
+            settings_path,
             api_url: format!("http://127.0.0.1:{api_port}"),
             alias,
-        }
-    }
-}
-
-#[derive(Clone, Serialize)]
-struct Settings {
-    sync_catalog: bool,
-    watch_folder: bool,
-    auto_accept_safe: bool,
-    /// Reach peers over the user's Tailscale network. Off until the user
-    /// turns it on: widening reachability is a deliberate act.
-    tailnet_enabled: bool,
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            sync_catalog: true,
-            watch_folder: false,
-            auto_accept_safe: false,
-            tailnet_enabled: false,
         }
     }
 }
@@ -472,6 +455,7 @@ async fn set_setting(
         }
     };
 
+    let mut tailnet_error = None;
     if let Some(enable) = tailnet_enable {
         if enable {
             if let Err(err) = state.tailnet.enable().await {
@@ -480,11 +464,23 @@ async fn set_setting(
                 // lie the user has no way to correct, since re-sending
                 // `true` would look like a no-op.
                 state.settings.lock().unwrap().tailnet_enabled = false;
-                return (StatusCode::BAD_REQUEST, err.to_string()).into_response();
+                tailnet_error = Some(err.to_string());
             }
         } else {
             state.tailnet.disable().await;
         }
+    }
+    // Persist after acting, so a failed enable does not leave a stored
+    // setting claiming the bridge is on.
+    let (snapshot, path) = {
+        let guard = state.settings.lock().unwrap();
+        (guard.clone(), state.settings_path.clone())
+    };
+    if let Err(err) = snapshot.save(&path) {
+        tracing::warn!(%err, "could not persist settings");
+    }
+    if let Some(err) = tailnet_error {
+        return (StatusCode::BAD_REQUEST, err).into_response();
     }
     Json(req.value).into_response()
 }

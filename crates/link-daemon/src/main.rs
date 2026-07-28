@@ -175,6 +175,16 @@ async fn main() -> Result<()> {
         args.api_port,
         args.alias.clone(),
     );
+    // A setting the user turned on must survive a restart, or every reboot
+    // silently narrows what the device can reach.
+    if link_daemon::settings::Settings::load_or_default(&node.config.settings_path())
+        .tailnet_enabled
+    {
+        match node.tailnet.enable().await {
+            Ok(()) => tracing::info!("tailnet bridge restored from settings"),
+            Err(err) => tracing::warn!(%err, "tailnet bridge was enabled but cannot start"),
+        }
+    }
     let ui_events = api_state.events.clone();
     let mut api_task = tokio::spawn(api::serve(api_state, args.api_port));
     let sync_node = node.clone();
