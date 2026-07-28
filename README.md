@@ -40,7 +40,9 @@ both fingerprints, and copy-paste commands to pair, send a file, and push
 context. Open `http://127.0.0.1:9482/`; the UI shows Node A's real identity
 and catalog. The first run can trigger the macOS firewall prompt for local
 mesh traffic — allow it. Ctrl-C stops both nodes and removes the temporary
-demo data.
+demo data. The demo starts disposable Node B with
+`--insecure-auto-accept-pairing` for non-interactive pairing; never use that
+flag on a real device.
 
 Today, pairing, daemon-to-daemon text/file transfer, and safe catalog context
 sync work. Provider registration, consent/grant flows, browser-file upload,

@@ -23,7 +23,8 @@ struct DaemonArgs {
     data_dir: Option<PathBuf>,
     api_port: u16,
     alias: String,
-    auto_accept_pairing: bool,
+    /// Insecure local-demo escape hatch; never enable on a real device.
+    insecure_auto_accept_pairing: bool,
 }
 
 fn parse_args() -> Result<DaemonArgs> {
@@ -31,7 +32,7 @@ fn parse_args() -> Result<DaemonArgs> {
     let mut data_dir = None;
     let mut api_port = 9482;
     let mut alias = "This device".to_string();
-    let mut auto_accept_pairing = false;
+    let mut insecure_auto_accept_pairing = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--data-dir" => {
@@ -47,9 +48,11 @@ fn parse_args() -> Result<DaemonArgs> {
                     .context("--api-port must be a valid u16")?;
             }
             "--alias" => alias = args.next().context("--alias needs a name")?,
-            "--auto-accept-pairing" => auto_accept_pairing = true,
+            "--insecure-auto-accept-pairing" => insecure_auto_accept_pairing = true,
             "--help" | "-h" => {
-                println!("Usage: link-daemon [--data-dir PATH] [--api-port PORT] [--alias NAME] [--auto-accept-pairing]");
+                println!(
+                    "Usage: link-daemon [--data-dir PATH] [--api-port PORT] [--alias NAME] [--insecure-auto-accept-pairing]\n\n  --insecure-auto-accept-pairing  INSECURE, local demos only: accept pairing without fingerprint confirmation"
+                );
                 std::process::exit(0);
             }
             _ => anyhow::bail!("unknown argument `{arg}`; use --help"),
@@ -59,7 +62,7 @@ fn parse_args() -> Result<DaemonArgs> {
         data_dir,
         api_port,
         alias,
-        auto_accept_pairing,
+        insecure_auto_accept_pairing,
     })
 }
 
@@ -73,6 +76,11 @@ async fn main() -> Result<()> {
         .init();
 
     let args = parse_args()?;
+    if args.insecure_auto_accept_pairing {
+        tracing::warn!(
+            "INSECURE DEMO MODE: pairing requests are accepted without fingerprint confirmation; use only for local demos, never on a real device"
+        );
+    }
     let config = args
         .data_dir
         .map(Config::at)
@@ -100,7 +108,7 @@ async fn main() -> Result<()> {
     });
     let pair_node = node.clone();
     let pair_alias = args.alias;
-    let auto_accept_pairing = args.auto_accept_pairing;
+    let insecure_auto_accept_pairing = args.insecure_auto_accept_pairing;
     let pair_events = ui_events.clone();
     let pairing_task = tokio::spawn(async move {
         let mut inbound = pair_node
@@ -109,7 +117,7 @@ async fn main() -> Result<()> {
             .expect("pairing receiver is only taken by the daemon");
         while let Some(request) = inbound.recv().await {
             match link_core::pairing::respond(&pair_node, request, &pair_alias, |_, _| {
-                auto_accept_pairing
+                insecure_auto_accept_pairing
             })
             .await
             {

@@ -56,7 +56,7 @@ echo "Building the local demo binaries (offline; later runs are incremental)…"
 mkdir -p "$WORK/node-a" "$WORK/node-b"
 "$DAEMON" --data-dir "$WORK/node-a" --api-port 9482 --alias "Node A" >"$WORK/node-a.log" 2>&1 &
 NODE_A_PID=$!
-"$DAEMON" --data-dir "$WORK/node-b" --api-port 9483 --alias "Node B" --auto-accept-pairing >"$WORK/node-b.log" 2>&1 &
+"$DAEMON" --data-dir "$WORK/node-b" --api-port 9483 --alias "Node B" --insecure-auto-accept-pairing >"$WORK/node-b.log" 2>&1 &
 NODE_B_PID=$!
 
 wait_for_http 9482
