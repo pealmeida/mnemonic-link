@@ -7,7 +7,11 @@
 //!     Axum server on 127.0.0.1:9482 (provider registration,
 //!     /v1/context/*, /v1/blobs/*, WebSocket broadcast)
 
-use anyhow::Result;
+mod api;
+
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
 use link_core::discovery::DiscoveryEvent;
 use link_core::transport::MeshTransport;
 use link_core::{Config, LinkNode};
@@ -21,12 +25,14 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let node = LinkNode::start(Config::default_dirs()?).await?;
+    let node = Arc::new(LinkNode::start(Config::default_dirs()?).await?);
     tracing::info!(
         fingerprint = %node.identity.fingerprint(),
         "daemon up — pair this device using the id above"
     );
 
+    let mut api_task = tokio::spawn(api::serve(api::ApiState { node: node.clone() }));
+    let mut api_finished = false;
     let mut events = node.mesh.discovery().subscribe();
     loop {
         tokio::select! {
@@ -34,10 +40,20 @@ async fn main() -> Result<()> {
             ev = events.recv() => if let Ok(DiscoveryEvent::Seen(p)) = ev {
                 let trusted = node.trust.is_trusted(&p.node_id);
                 tracing::info!(peer = %p.node_id, trusted, "peer on LAN");
+            },
+            api = &mut api_task => {
+                api_finished = true;
+                api.context("agent API task panicked")??;
+                break;
             }
         }
     }
 
     tracing::info!("shutting down");
+    if !api_finished {
+        api_task.abort();
+        let _ = api_task.await;
+    }
+    let node = Arc::try_unwrap(node).map_err(|_| anyhow::anyhow!("daemon still has node refs"))?;
     node.shutdown().await
 }

@@ -62,6 +62,12 @@ enum Command {
         #[arg(long, default_value = "./received")]
         dest: PathBuf,
     },
+    /// Push text context into the local daemon API.
+    Push {
+        scope: String,
+        key: String,
+        text: String,
+    },
     /// Manage the trust store.
     Trust {
         #[command(subcommand)]
@@ -210,6 +216,11 @@ async fn main() -> Result<()> {
             node.shutdown().await?;
         }
 
+        Command::Push { scope, key, text } => {
+            let response = post_push(&scope, &key, &text)?;
+            println!("{response}");
+        }
+
         Command::Trust { action } => {
             let node = LinkNode::start(config).await?;
             match action {
@@ -235,6 +246,54 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn post_push(scope: &str, key: &str, text: &str) -> Result<String> {
+    use std::io::{Read, Write};
+
+    let body = format!(
+        "{{\"scope\":\"{}\",\"key\":\"{}\",\"text\":\"{}\"}}",
+        json_escape(scope),
+        json_escape(key),
+        json_escape(text)
+    );
+    let request = format!(
+        "POST /v1/context/push HTTP/1.1\r\n\
+         host: 127.0.0.1:9482\r\n\
+         content-type: application/json\r\n\
+         content-length: {}\r\n\
+         connection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", 9482))
+        .context("connecting to local link-daemon API on 127.0.0.1:9482")?;
+    stream.write_all(request.as_bytes())?;
+
+    let mut response = String::new();
+    stream.read_to_string(&mut response)?;
+    let (head, body) = response.split_once("\r\n\r\n").unwrap_or((&response, ""));
+    if !head.starts_with("HTTP/1.1 200") {
+        anyhow::bail!("push failed: {head}\n{body}");
+    }
+    Ok(body.to_string())
+}
+
+fn json_escape(value: &str) -> String {
+    let mut out = String::new();
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn prompt_yes_no(question: &str) -> bool {
