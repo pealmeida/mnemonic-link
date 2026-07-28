@@ -284,6 +284,20 @@ pub struct MeshDiscovery {
     known: Arc<RwLock<HashMap<String, PeerInfo>>>,
 }
 
+/// mDNS re-announces continuously. Emit only on a real change, so consumers
+/// are not woken several times a second for identical state.
+fn should_emit(known: &mut HashMap<String, PeerInfo>, info: &PeerInfo) -> bool {
+    let mut next = info.clone();
+    next.addrs.sort();
+    match known.get(&next.node_id) {
+        Some(prev) if prev.addrs == next.addrs => false,
+        _ => {
+            known.insert(next.node_id.clone(), next);
+            true
+        }
+    }
+}
+
 impl MeshDiscovery {
     fn new() -> Self {
         let (tx, _) = broadcast::channel(64);
@@ -304,15 +318,20 @@ impl MeshDiscovery {
                 match item {
                     MdnsDiscoveryEvent::Discovered { endpoint_info, .. } => {
                         let node_id = endpoint_info.endpoint_id.to_string();
-                        let addrs: Vec<String> =
+                        let mut addrs: Vec<String> =
                             endpoint_info.ip_addrs().map(|a| a.to_string()).collect();
+                        addrs.sort();
                         let info = PeerInfo {
-                            node_id: node_id.clone(),
+                            node_id,
                             addrs,
                             source: DiscoverySource::Mdns,
                         };
-                        known.write().await.insert(node_id, info.clone());
-                        let _ = tx.send(DiscoveryEvent::Seen(info));
+                        let mut guard = known.write().await;
+                        let emit = should_emit(&mut guard, &info);
+                        drop(guard);
+                        if emit {
+                            let _ = tx.send(DiscoveryEvent::Seen(info));
+                        }
                     }
                     MdnsDiscoveryEvent::Expired { endpoint_id } => {
                         let node_id = endpoint_id.to_string();
@@ -369,5 +388,33 @@ impl MeshStream for IrohStream {
     async fn finish(mut self: Box<Self>) -> Result<()> {
         self.send.finish().context("finishing stream")?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use link_types::{DiscoverySource, PeerInfo};
+
+    fn peer(addrs: &[&str]) -> PeerInfo {
+        PeerInfo {
+            node_id: "n1".into(),
+            addrs: addrs.iter().map(|a| a.to_string()).collect(),
+            source: DiscoverySource::Mdns,
+        }
+    }
+
+    #[test]
+    fn an_unchanged_announcement_is_not_re_emitted() {
+        let mut known = HashMap::new();
+        assert!(should_emit(&mut known, &peer(&["1.2.3.4:1"])));
+        assert!(!should_emit(&mut known, &peer(&["1.2.3.4:1"])));
+    }
+
+    #[test]
+    fn a_changed_address_set_is_re_emitted() {
+        let mut known = HashMap::new();
+        assert!(should_emit(&mut known, &peer(&["1.2.3.4:1"])));
+        assert!(should_emit(&mut known, &peer(&["1.2.3.4:1", "5.6.7.8:2"])));
     }
 }
