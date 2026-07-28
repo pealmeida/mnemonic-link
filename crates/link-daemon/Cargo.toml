@@ -1,0 +1,17 @@
+[package]
+name = "link-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "link-daemon"
+path = "src/main.rs"
+
+[dependencies]
+link-core = { workspace = true }
+link-types = { workspace = true }
+tokio = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

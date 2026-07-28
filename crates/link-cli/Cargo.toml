@@ -1,0 +1,17 @@
+[package]
+name = "link-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "link"
+path = "src/main.rs"
+
+[dependencies]
+link-core = { workspace = true }
+link-types = { workspace = true }
+tokio = { workspace = true }
+clap = { workspace = true }
+anyhow = { workspace = true }
+tracing-subscriber = { workspace = true }

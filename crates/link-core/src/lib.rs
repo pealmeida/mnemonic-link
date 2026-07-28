@@ -1,0 +1,103 @@
+//! # link-core
+//!
+//! The headless heart of MneLINK. Everything the daemon, the CLI, and the
+//! Tauri shell do goes through this crate.
+//!
+//! Design rule (ADR-5): **no iroh types leak out of `iroh_adapter`.**
+//! The rest of the codebase depends on the `Discovery` and `MeshTransport`
+//! traits plus the plain types in `link-types`. This keeps the transport
+//! swappable per platform (e.g. Bonjour-based discovery on iOS) and keeps
+//! iroh version churn contained in a single module.
+
+pub mod discovery;
+pub mod identity;
+pub mod iroh_adapter;
+pub mod transport;
+pub mod trust;
+
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+
+/// Application-Layer Protocol Negotiation ids for MneLINK streams.
+pub mod alpn {
+    /// MDCE catalog sync (vector-clock summary + delta exchange). M2.
+    pub const SYNC: &[u8] = b"mnelink/sync/1";
+    // Blob transfer uses iroh-blobs' own ALPN; no custom id needed.
+}
+
+/// Resolved filesystem layout for a MneLINK node.
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// Root data directory (keys, trust store, catalog db, blob store).
+    pub data_dir: PathBuf,
+}
+
+impl Config {
+    /// Platform default: e.g. `~/.local/share/mnelink` on Linux,
+    /// `~/Library/Application Support/br.mnelink.app` on macOS.
+    pub fn default_dirs() -> Result<Self> {
+        let dirs = directories::ProjectDirs::from("br", "mnelink", "mnelink")
+            .context("could not resolve a platform data directory")?;
+        Ok(Self {
+            data_dir: dirs.data_dir().to_path_buf(),
+        })
+    }
+
+    /// Override the data dir — used by tests and by running several
+    /// nodes on one machine (`link --data-dir /tmp/node-b ...`).
+    pub fn at(data_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            data_dir: data_dir.into(),
+        }
+    }
+
+    pub fn key_path(&self) -> PathBuf {
+        self.data_dir.join("identity.key")
+    }
+
+    pub fn trust_path(&self) -> PathBuf {
+        self.data_dir.join("trusted_peers.json")
+    }
+}
+
+/// A running MneLINK node: identity + trust store + transport.
+///
+/// This is the object the daemon and the Tauri shell own. The CLI builds
+/// one per invocation.
+pub struct LinkNode {
+    pub config: Config,
+    pub identity: identity::Identity,
+    pub trust: trust::TrustStore,
+    pub mesh: iroh_adapter::IrohMesh,
+}
+
+impl LinkNode {
+    pub async fn start(config: Config) -> Result<Self> {
+        tokio::fs::create_dir_all(&config.data_dir)
+            .await
+            .with_context(|| format!("creating data dir {}", config.data_dir.display()))?;
+
+        let identity = identity::Identity::load_or_create(&config.key_path())?;
+        let trust = trust::TrustStore::load_or_default(&config.trust_path())?;
+        let mesh = iroh_adapter::IrohMesh::spawn(&identity, trust.clone()).await?;
+
+        tracing::info!(
+            node_id = %identity.node_id_string(),
+            fingerprint = %identity.fingerprint(),
+            "link node started"
+        );
+
+        Ok(Self {
+            config,
+            identity,
+            trust,
+            mesh,
+        })
+    }
+
+    /// Gracefully shut down the transport.
+    pub async fn shutdown(self) -> Result<()> {
+        self.mesh.shutdown().await
+    }
+}

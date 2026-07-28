@@ -1,0 +1,20 @@
+[package]
+name = "link-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+link-types = { workspace = true }
+iroh = { workspace = true }
+iroh-blobs = { workspace = true }
+tokio = { workspace = true }
+futures = { workspace = true }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+directories = { workspace = true }
+rand = { workspace = true }

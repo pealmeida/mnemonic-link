@@ -1,0 +1,44 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/link-types",
+    "crates/link-core",
+    "crates/link-cli",
+    "crates/link-daemon",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/pealmeida/mnemonic-link"
+
+[workspace.dependencies]
+# -- Pinned P2P stack (see docs/DECISIONS.md ADR-5) --
+iroh = { version = "=1.0.3", features = ["discovery-local-network"] }
+iroh-blobs = "=0.103.0"
+
+# -- Async runtime & utilities --
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "fs", "signal"] }
+futures = "0.3"
+async-trait = "0.1"
+
+# -- Serialization & data --
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+# -- Errors, logging, config --
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+directories = "6"
+rand = "0.8"
+
+# -- CLI --
+clap = { version = "4", features = ["derive"] }
+
+# -- Internal crates --
+link-types = { path = "crates/link-types" }
+link-core = { path = "crates/link-core" }

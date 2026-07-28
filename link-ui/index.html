@@ -1,0 +1,1953 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<title>MneLINK</title>
+<!--
+  MneLINK UI shell — Share / Mesh / Agents / Settings.
+
+  Zero network dependencies by design: no CDN, no web fonts, no icon
+  package. The whole thing is one file that renders identically on an
+  air-gapped LAN, which is the product's core promise. Fonts are system
+  stacks; icons are inline SVG.
+
+  Runs in two modes (see the Bridge section at the bottom of this file):
+    * mock   — seeded fake mesh, simulated events. Open the file, or
+               serve it over your LAN to test on a phone.
+    * tauri  — invokes link-core through Tauri IPC. Command and event
+               names are the contract in docs/UI_CONTRACT.md.
+  Mode is auto-detected: if window.__TAURI__ exists, it's tauri.
+
+  State lives in memory only (no localStorage) — reload resets the mock.
+-->
+<style>
+/* ---------------------------------------------------------------------
+   TOKENS
+   Palette: an instrument housing, not a consumer app. Signal colours
+   carry meaning and are never used decoratively:
+     transfer = blue      bytes in motion
+     agent    = violet    machine-authored context
+     mesh     = green     trusted and reachable
+     lock     = amber     consent required   <- the product's soul
+   Type: the mono face is the DISPLAY face. Everything identifying in
+   this product is a hash, a key, or a fingerprint, so the technical
+   face leads and the UI face supports it.
+--------------------------------------------------------------------- */
+:root {
+  --mono: ui-monospace, "SF Mono", "Cascadia Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  --ui: system-ui, -apple-system, "Segoe UI", Roboto, Ubuntu, sans-serif;
+
+  --r-sm: 6px;
+  --r-md: 10px;
+  --r-lg: 16px;
+  --pad: 20px;
+
+  --transfer: #3ea6ff;
+  --agent: #a78bfa;
+  --mesh: #34d399;
+  --lock: #f0a830;
+  --danger: #f2555a;
+}
+
+html[data-theme="dark"] {
+  --bg-0: #0c1116;
+  --bg-1: #141b22;
+  --bg-2: #1c2631;
+  --bg-3: #26323f;
+  --line: #26313d;
+  --line-soft: #1c2631;
+  --text: #e4ecf2;
+  --dim: #94a8b8;
+  --faint: #5f7688;
+  --shadow: 0 8px 32px rgba(0, 0, 0, .5);
+  --tint: 18%;
+}
+
+html[data-theme="light"] {
+  --bg-0: #eef2f5;
+  --bg-1: #ffffff;
+  --bg-2: #f2f6f9;
+  --bg-3: #e2eaf0;
+  --line: #d3dee6;
+  --line-soft: #e5ecf1;
+  --text: #0f1820;
+  --dim: #4d6376;
+  --faint: #7b93a6;
+  --shadow: 0 8px 28px rgba(20, 40, 60, .12);
+  --tint: 92%;
+
+  --transfer: #0d74d1;
+  --agent: #7048d6;
+  --mesh: #0e9464;
+  --lock: #b06f00;
+  --danger: #cc2f36;
+}
+
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+
+html, body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+}
+
+body {
+  background: var(--bg-0);
+  color: var(--text);
+  font-family: var(--ui);
+  font-size: 15px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+}
+
+button, input, select { font: inherit; color: inherit; }
+
+:focus-visible {
+  outline: 2px solid var(--transfer);
+  outline-offset: 2px;
+  border-radius: var(--r-sm);
+}
+
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-thumb { background: var(--bg-3); border-radius: 6px; border: 3px solid var(--bg-0); }
+
+/* ---------------------------------------------------------------------
+   APP FRAME — bottom tabs on narrow, side rail from 900px
+--------------------------------------------------------------------- */
+#app {
+  display: grid;
+  height: 100%;
+  grid-template-rows: 1fr auto;
+}
+
+#rail { display: none; }
+
+#main {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-bottom: 12px;
+}
+
+.page { display: none; }
+.page.on { display: block; }
+
+.wrap { max-width: 940px; margin: 0 auto; padding: 0 var(--pad) 40px; }
+
+/* Top bar (narrow only) */
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px var(--pad);
+  padding-top: max(14px, env(safe-area-inset-top));
+  background: color-mix(in srgb, var(--bg-0) 88%, transparent);
+  backdrop-filter: blur(12px);
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.topbar h1 {
+  margin: 0;
+  font-family: var(--mono);
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: .14em;
+  text-transform: uppercase;
+}
+
+/* Bottom tab bar */
+#tabs {
+  display: flex;
+  border-top: 1px solid var(--line);
+  background: var(--bg-1);
+  padding-bottom: env(safe-area-inset-bottom);
+}
+
+.tab {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  padding: 9px 4px 8px;
+  background: none;
+  border: 0;
+  cursor: pointer;
+  color: var(--faint);
+  transition: color .15s;
+}
+
+.tab span {
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: .1em;
+  text-transform: uppercase;
+}
+
+.tab:hover { color: var(--dim); }
+.tab[aria-selected="true"] { color: var(--accent, var(--text)); }
+
+@media (min-width: 900px) {
+  #app { grid-template-columns: 236px 1fr; grid-template-rows: 1fr; }
+  #tabs { display: none; }
+  .topbar { display: none; }
+  #rail {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 22px 14px;
+    border-right: 1px solid var(--line);
+    background: var(--bg-1);
+    overflow-y: auto;
+  }
+  .wrap { padding-top: 30px; }
+}
+
+.rail-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 10px 22px;
+}
+
+.rail-brand strong {
+  font-family: var(--mono);
+  font-size: 15px;
+  letter-spacing: .16em;
+}
+
+.rail-item {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 9px 11px;
+  border: 0;
+  border-radius: var(--r-md);
+  background: none;
+  color: var(--dim);
+  cursor: pointer;
+  text-align: left;
+  transition: background .15s, color .15s;
+}
+
+.rail-item:hover { background: var(--bg-2); color: var(--text); }
+
+.rail-item[aria-selected="true"] {
+  background: color-mix(in srgb, var(--accent) var(--tint), var(--bg-1));
+  color: var(--accent);
+}
+
+.rail-item span { font-size: 14px; font-weight: 500; }
+.rail-foot { margin-top: auto; padding-top: 20px; }
+
+/* ---------------------------------------------------------------------
+   PRIMITIVES
+--------------------------------------------------------------------- */
+.eyebrow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 30px 0 11px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: .16em;
+  text-transform: uppercase;
+  color: var(--faint);
+}
+
+.eyebrow em { font-style: normal; color: var(--dim); letter-spacing: .08em; }
+
+.panel {
+  background: var(--bg-1);
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+}
+
+.stack { display: flex; flex-direction: column; gap: 10px; }
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  padding: 13px 15px;
+}
+
+.row + .row { border-top: 1px solid var(--line-soft); }
+.row-main { flex: 1; min-width: 0; }
+
+.row-title {
+  font-size: 14.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.row-sub {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.glyph {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 38px;
+  height: 38px;
+  border-radius: var(--r-md);
+  background: var(--bg-2);
+  color: var(--dim);
+}
+
+.glyph.on {
+  background: color-mix(in srgb, var(--accent) var(--tint), var(--bg-1));
+  color: var(--accent);
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 9px 15px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--bg-2);
+  color: var(--text);
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background .15s, border-color .15s, transform .08s;
+}
+
+.btn:hover { background: var(--bg-3); }
+.btn:active { transform: scale(.98); }
+.btn:disabled { opacity: .45; cursor: not-allowed; }
+
+.btn-key {
+  background: var(--accent, var(--transfer));
+  border-color: transparent;
+  color: #05090d;
+}
+
+.btn-key:hover { background: color-mix(in srgb, var(--accent, var(--transfer)) 86%, white); }
+html[data-theme="light"] .btn-key { color: #fff; }
+
+.btn-quiet { background: none; }
+.btn-quiet:hover { background: var(--bg-2); }
+
+.btn-wide { width: 100%; }
+
+.btn-danger { color: var(--danger); }
+.btn-danger:hover { background: color-mix(in srgb, var(--danger) 14%, var(--bg-2)); }
+
+.btn-icon {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-md);
+  background: none;
+  color: var(--dim);
+  cursor: pointer;
+}
+
+.btn-icon:hover { background: var(--bg-2); color: var(--text); }
+
+.tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2.5px 7px;
+  border-radius: var(--r-sm);
+  background: var(--bg-2);
+  color: var(--dim);
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: .07em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.tag[data-v="safe"] { background: color-mix(in srgb, var(--mesh) var(--tint), var(--bg-1)); color: var(--mesh); }
+.tag[data-v="mesh-locked"] { background: color-mix(in srgb, var(--lock) var(--tint), var(--bg-1)); color: var(--lock); }
+.tag[data-v="private"] { background: var(--bg-3); color: var(--dim); }
+.tag[data-v="agent"] { background: color-mix(in srgb, var(--agent) var(--tint), var(--bg-1)); color: var(--agent); }
+
+.dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--mesh);
+  flex: none;
+}
+
+.dot-live { box-shadow: 0 0 0 0 color-mix(in srgb, var(--mesh) 60%, transparent); animation: ping 2.4s ease-out infinite; }
+
+@keyframes ping {
+  70% { box-shadow: 0 0 0 7px transparent; }
+  100% { box-shadow: 0 0 0 0 transparent; }
+}
+
+.empty {
+  padding: 34px 22px;
+  text-align: center;
+  color: var(--faint);
+}
+
+.empty p { margin: 0 0 14px; font-size: 13.5px; }
+
+.hash {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--faint);
+}
+
+.bar {
+  height: 4px;
+  border-radius: 3px;
+  background: var(--bg-3);
+  overflow: hidden;
+}
+
+.bar i {
+  display: block;
+  height: 100%;
+  border-radius: 3px;
+  background: var(--transfer);
+  transition: width .3s ease;
+}
+
+/* ---------------------------------------------------------------------
+   SIGNATURE — the fingerprint chip.
+   Identity in this product is a 12-hex-digit fingerprint. It appears on
+   every device row, in pairing, and in every consent request, always in
+   the same form: three colour bars derived deterministically from the
+   digits, then the digits themselves. Users verify by shape and colour
+   first, characters second.
+--------------------------------------------------------------------- */
+.fp {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 3px 8px 3px 4px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--bg-2);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  letter-spacing: .04em;
+  color: var(--dim);
+  white-space: nowrap;
+}
+
+.fp-bars { display: flex; gap: 2px; }
+.fp-bars i { width: 4px; height: 13px; border-radius: 1.5px; }
+
+.fp-lg {
+  padding: 9px 14px 9px 9px;
+  font-size: 17px;
+  letter-spacing: .1em;
+  color: var(--text);
+  gap: 11px;
+}
+
+.fp-lg .fp-bars i { width: 7px; height: 24px; border-radius: 2px; }
+
+/* ---------------------------------------------------------------------
+   SHARE
+--------------------------------------------------------------------- */
+.drop {
+  display: grid;
+  place-items: center;
+  gap: 4px;
+  padding: 34px 20px;
+  border: 1.5px dashed var(--line);
+  border-radius: var(--r-lg);
+  background: var(--bg-1);
+  cursor: pointer;
+  text-align: center;
+  transition: border-color .15s, background .15s;
+}
+
+.drop:hover, .drop.hot {
+  border-color: var(--transfer);
+  background: color-mix(in srgb, var(--transfer) 8%, var(--bg-1));
+}
+
+.drop strong { font-size: 15px; }
+.drop small { color: var(--faint); font-size: 12.5px; }
+.drop svg { color: var(--transfer); margin-bottom: 6px; }
+
+.provider-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 15px;
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.coll {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 15px;
+  cursor: pointer;
+  background: none;
+  border: 0;
+  border-top: 1px solid var(--line-soft);
+  width: 100%;
+  text-align: left;
+  color: inherit;
+}
+
+.coll:hover { background: var(--bg-2); }
+.coll:disabled { cursor: default; opacity: .6; }
+.coll:disabled:hover { background: none; }
+
+/* ---------------------------------------------------------------------
+   MESH — restrained radar. Motion is one slow sweep, and it stops
+   entirely under prefers-reduced-motion.
+--------------------------------------------------------------------- */
+.radar {
+  position: relative;
+  height: 250px;
+  border-radius: var(--r-lg);
+  background:
+    radial-gradient(circle at 50% 50%, color-mix(in srgb, var(--mesh) 9%, var(--bg-1)) 0%, var(--bg-1) 68%);
+  border: 1px solid var(--line);
+  overflow: hidden;
+}
+
+.radar-rings, .radar-sweep { position: absolute; inset: 0; }
+.radar-rings circle { fill: none; stroke: var(--line); }
+.radar-sweep { animation: sweep 7s linear infinite; transform-origin: 50% 50%; }
+.radar-sweep line { stroke: var(--mesh); stroke-width: 1.5; opacity: .5; }
+
+@keyframes sweep { to { transform: rotate(360deg); } }
+
+@media (prefers-reduced-motion: reduce) {
+  .radar-sweep { animation: none; opacity: .25; }
+  .dot-live { animation: none; }
+  * { transition-duration: .01ms !important; }
+}
+
+.node {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  transform: translate(-50%, -50%);
+}
+
+.node b {
+  display: grid;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  border-radius: 50%;
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+  color: var(--dim);
+}
+
+.node.self b {
+  background: color-mix(in srgb, var(--mesh) 22%, var(--bg-1));
+  border-color: var(--mesh);
+  color: var(--mesh);
+}
+
+.node.paired b { border-color: color-mix(in srgb, var(--mesh) 55%, var(--line)); color: var(--text); }
+
+.node em {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  font-style: normal;
+  letter-spacing: .06em;
+  color: var(--dim);
+  background: color-mix(in srgb, var(--bg-0) 75%, transparent);
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+
+/* ---------------------------------------------------------------------
+   AGENTS
+--------------------------------------------------------------------- */
+.daemon {
+  padding: 15px;
+  border-radius: var(--r-lg);
+  background: var(--bg-1);
+  border: 1px solid var(--line);
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.daemon dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 16px; margin: 12px 0 0; }
+.daemon dt { color: var(--faint); }
+.daemon dd { margin: 0; color: var(--dim); overflow: hidden; text-overflow: ellipsis; }
+
+.entry { padding: 14px 15px; }
+.entry + .entry { border-top: 1px solid var(--line-soft); }
+
+.entry-top { display: flex; align-items: flex-start; gap: 11px; }
+.entry-scope { font-family: var(--mono); font-size: 11px; color: var(--faint); }
+.entry-key { font-size: 14.5px; font-weight: 600; word-break: break-all; }
+
+.entry-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line-soft);
+}
+
+.derived {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 9px;
+  padding: 7px 10px;
+  border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--mesh) 9%, var(--bg-2));
+  font-size: 12px;
+  color: var(--dim);
+}
+
+/* ---------------------------------------------------------------------
+   SETTINGS
+--------------------------------------------------------------------- */
+.field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 13px 15px;
+}
+
+.field + .field { border-top: 1px solid var(--line-soft); }
+.field-label { font-size: 14px; font-weight: 500; }
+.field-help { font-size: 12px; color: var(--faint); margin-top: 2px; }
+
+.seg { display: flex; gap: 3px; padding: 3px; border-radius: var(--r-md); background: var(--bg-2); }
+
+.seg button {
+  padding: 6px 12px;
+  border: 0;
+  border-radius: 7px;
+  background: none;
+  color: var(--dim);
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+  cursor: pointer;
+}
+
+.seg button[aria-pressed="true"] { background: var(--bg-0); color: var(--text); }
+
+.switch {
+  position: relative;
+  flex: none;
+  width: 42px;
+  height: 24px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--bg-3);
+  cursor: pointer;
+  transition: background .18s;
+}
+
+.switch::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--text);
+  transition: transform .18s;
+}
+
+.switch[aria-checked="true"] { background: var(--accent, var(--transfer)); }
+.switch[aria-checked="true"]::after { transform: translateX(18px); background: #fff; }
+
+/* ---------------------------------------------------------------------
+   SHEETS & MODALS
+--------------------------------------------------------------------- */
+.veil {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: grid;
+  background: color-mix(in srgb, #000 58%, transparent);
+  backdrop-filter: blur(3px);
+  align-items: end;
+  justify-items: stretch;
+}
+
+.veil[hidden] { display: none; }
+
+.sheet {
+  background: var(--bg-1);
+  border-top: 1px solid var(--line);
+  border-radius: var(--r-lg) var(--r-lg) 0 0;
+  box-shadow: var(--shadow);
+  max-height: 90vh;
+  overflow-y: auto;
+  padding-bottom: env(safe-area-inset-bottom);
+  animation: rise .22s ease-out;
+}
+
+@keyframes rise { from { transform: translateY(18px); opacity: .4; } }
+
+@media (min-width: 700px) {
+  .veil { align-items: center; justify-items: center; padding: 24px; }
+  .sheet { width: 100%; max-width: 520px; border-radius: var(--r-lg); border: 1px solid var(--line); }
+}
+
+.sheet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 18px;
+  border-bottom: 1px solid var(--line-soft);
+  position: sticky;
+  top: 0;
+  background: var(--bg-1);
+  z-index: 2;
+}
+
+.sheet-head h2 {
+  margin: 0;
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: .15em;
+  text-transform: uppercase;
+  color: var(--dim);
+}
+
+.sheet-body { padding: 18px; }
+.sheet-foot { display: flex; gap: 10px; padding: 0 18px 18px; }
+.sheet-foot .btn { flex: 1; }
+
+.pick {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 12px 14px;
+  margin-bottom: 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--bg-2);
+  cursor: pointer;
+  text-align: left;
+  color: inherit;
+}
+
+.pick[aria-pressed="true"] {
+  border-color: var(--transfer);
+  background: color-mix(in srgb, var(--transfer) 12%, var(--bg-1));
+}
+
+.pick-check {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border: 1.5px solid var(--line);
+  border-radius: 5px;
+  color: transparent;
+}
+
+.pick[aria-pressed="true"] .pick-check { background: var(--transfer); border-color: var(--transfer); color: #05090d; }
+
+.payload {
+  display: flex;
+  gap: 13px;
+  padding: 14px;
+  border-radius: var(--r-md);
+  background: var(--bg-2);
+  margin-bottom: 18px;
+}
+
+.consent-lede {
+  display: grid;
+  place-items: center;
+  gap: 12px;
+  padding: 22px 18px 6px;
+  text-align: center;
+}
+
+.consent-lede .glyph {
+  width: 48px;
+  height: 48px;
+  background: color-mix(in srgb, var(--lock) var(--tint), var(--bg-1));
+  color: var(--lock);
+}
+
+.consent-item {
+  padding: 13px 15px;
+  margin: 16px 0 8px;
+  border-radius: var(--r-md);
+  background: var(--bg-2);
+  border-left: 3px solid var(--lock);
+}
+
+.toast {
+  position: fixed;
+  left: 50%;
+  bottom: 92px;
+  z-index: 80;
+  transform: translateX(-50%);
+  padding: 11px 18px;
+  border-radius: 999px;
+  background: var(--bg-3);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+  font-size: 13.5px;
+  animation: rise .2s ease-out;
+}
+
+.toast[hidden] { display: none; }
+
+@media (min-width: 900px) { .toast { bottom: 28px; } }
+</style>
+</head>
+<body>
+<div id="app">
+
+  <!-- Side rail (>=900px) -->
+  <nav id="rail" aria-label="Sections">
+    <div class="rail-brand">
+      <span class="dot dot-live"></span>
+      <strong>MNELINK</strong>
+    </div>
+    <button class="rail-item" data-nav="share"    style="--accent: var(--transfer)" aria-selected="true"><i data-icon="share"></i><span>Share</span></button>
+    <button class="rail-item" data-nav="mesh"     style="--accent: var(--mesh)"     aria-selected="false"><i data-icon="mesh"></i><span>Mesh</span></button>
+    <button class="rail-item" data-nav="agents"   style="--accent: var(--agent)"    aria-selected="false"><i data-icon="agent"></i><span>Agents</span></button>
+    <button class="rail-item" data-nav="settings" style="--accent: var(--text)"     aria-selected="false"><i data-icon="settings"></i><span>Settings</span></button>
+    <div class="rail-foot" id="rail-identity"></div>
+  </nav>
+
+  <main id="main">
+    <header class="topbar">
+      <div style="display:flex;align-items:center;gap:9px">
+        <span class="dot dot-live"></span>
+        <h1 id="page-title">Share</h1>
+      </div>
+      <div id="topbar-status" class="hash"></div>
+    </header>
+
+    <!-- ============================== SHARE ============================== -->
+    <section class="page on" id="page-share" style="--accent: var(--transfer)">
+      <div class="wrap">
+        <div class="eyebrow" style="margin-top:22px">Send</div>
+        <div class="drop" id="drop" tabindex="0" role="button" aria-label="Choose files to share">
+          <i data-icon="upload" data-size="26"></i>
+          <strong>Drop files or choose them</strong>
+          <small>Or paste text to send it as context</small>
+        </div>
+        <input type="file" id="file-input" multiple hidden>
+
+        <div class="eyebrow">Vault <em id="vault-state"></em></div>
+        <div class="panel" id="providers"></div>
+
+        <div class="eyebrow">Devices <em id="device-count"></em></div>
+        <div class="panel stack" id="devices" style="gap:0"></div>
+      </div>
+    </section>
+
+    <!-- ============================== MESH =============================== -->
+    <section class="page" id="page-mesh" style="--accent: var(--mesh)">
+      <div class="wrap">
+        <div class="eyebrow" style="margin-top:22px">Local network</div>
+        <div class="radar" id="radar"></div>
+
+        <div class="eyebrow">Paired <em id="paired-count"></em></div>
+        <div class="panel" id="paired-list"></div>
+
+        <div class="eyebrow">Seen nearby <em>not paired</em></div>
+        <div class="panel" id="unpaired-list"></div>
+
+        <div style="margin-top:18px">
+          <button class="btn btn-key btn-wide" id="btn-pair"><i data-icon="link"></i>Pair a device</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================= AGENTS ============================== -->
+    <section class="page" id="page-agents" style="--accent: var(--agent)">
+      <div class="wrap">
+        <div class="eyebrow" style="margin-top:22px">Daemon</div>
+        <div class="daemon" id="daemon"></div>
+
+        <div class="eyebrow">Catalog <em id="catalog-count"></em></div>
+        <div class="panel" id="catalog"></div>
+
+        <div style="margin-top:18px">
+          <button class="btn btn-wide" id="btn-push"><i data-icon="plus"></i>Push context</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================ SETTINGS ============================= -->
+    <section class="page" id="page-settings" style="--accent: var(--text)">
+      <div class="wrap">
+        <div class="eyebrow" style="margin-top:22px">This device</div>
+        <div class="panel" id="identity-panel"></div>
+
+        <div class="eyebrow">Appearance</div>
+        <div class="panel">
+          <div class="field">
+            <div>
+              <div class="field-label">Theme</div>
+              <div class="field-help">Follows the system unless you pick one.</div>
+            </div>
+            <div class="seg" id="theme-seg">
+              <button data-theme-set="dark" aria-pressed="true">Dark</button>
+              <button data-theme-set="light" aria-pressed="false">Light</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="eyebrow">Sync</div>
+        <div class="panel" id="sync-panel"></div>
+
+        <div class="eyebrow">Consent grants <em id="grant-count"></em></div>
+        <div class="panel" id="grants"></div>
+
+        <div class="eyebrow">Network</div>
+        <div class="panel" id="network-panel"></div>
+
+        <div id="mock-section" hidden>
+          <div class="eyebrow">Mock controls <em>mock mode only</em></div>
+          <div class="panel">
+            <div class="field">
+              <div>
+                <div class="field-label">Simulate a consent request</div>
+                <div class="field-help">A paired device asks for a locked Vault item.</div>
+              </div>
+              <button class="btn" id="sim-consent">Fire</button>
+            </div>
+            <div class="field">
+              <div>
+                <div class="field-label">Simulate an agent push</div>
+                <div class="field-help">Adds a catalog entry from a remote agent.</div>
+              </div>
+              <button class="btn" id="sim-push">Fire</button>
+            </div>
+            <div class="field">
+              <div>
+                <div class="field-label">Simulate a device appearing</div>
+                <div class="field-help">A new unpaired NodeId shows up on the LAN.</div>
+              </div>
+              <button class="btn" id="sim-peer">Fire</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="eyebrow">About</div>
+        <div class="panel">
+          <div class="field">
+            <div>
+              <div class="field-label">MneLINK</div>
+              <div class="field-help" id="about-line">UI shell 0.1.0</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Bottom tabs (<900px) -->
+  <nav id="tabs" aria-label="Sections">
+    <button class="tab" data-nav="share"    style="--accent: var(--transfer)" aria-selected="true"><i data-icon="share"></i><span>Share</span></button>
+    <button class="tab" data-nav="mesh"     style="--accent: var(--mesh)"     aria-selected="false"><i data-icon="mesh"></i><span>Mesh</span></button>
+    <button class="tab" data-nav="agents"   style="--accent: var(--agent)"    aria-selected="false"><i data-icon="agent"></i><span>Agents</span></button>
+    <button class="tab" data-nav="settings" style="--accent: var(--text)"     aria-selected="false"><i data-icon="settings"></i><span>Settings</span></button>
+  </nav>
+</div>
+
+<div class="veil" id="veil" hidden><div class="sheet" id="sheet" role="dialog" aria-modal="true"></div></div>
+<div class="toast" id="toast" hidden role="status"></div>
+<script>
+"use strict";
+
+/* =====================================================================
+   ICONS — inline so the app never reaches the network.
+   ===================================================================== */
+const ICONS = {
+  share:    '<path d="M4 14v5a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-5"/><path d="M12 15V3"/><path d="m8 7 4-4 4 4"/>',
+  mesh:     '<circle cx="12" cy="12" r="2.5"/><circle cx="5" cy="6" r="2"/><circle cx="19" cy="6" r="2"/><circle cx="19" cy="18" r="2"/><path d="M6.6 7.4 10 10.4M17.4 7.4 14 10.4M17.4 16.6 14 13.6"/>',
+  agent:    '<rect x="4" y="8" width="16" height="12" rx="2.5"/><path d="M12 4v4M9 14h.01M15 14h.01"/>',
+  settings: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-2.7 1.1V21a2 2 0 1 1-4 0v-.2A1.6 1.6 0 0 0 8 19.4a1.6 1.6 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.6 1.6 0 0 0-1.1-2.7H2a2 2 0 1 1 0-4h.2A1.6 1.6 0 0 0 4.6 8a1.6 1.6 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1A1.6 1.6 0 0 0 9 4.6h.1A1.6 1.6 0 0 0 10 3.1V3a2 2 0 1 1 4 0v.2a1.6 1.6 0 0 0 2.7 1.1l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.6 1.6 0 0 0 1.1 2.7H21a2 2 0 1 1 0 4h-.2a1.6 1.6 0 0 0-1.4 1.2z"/>',
+  upload:   '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M7 9l5-5 5 5"/><path d="M12 4v12"/>',
+  laptop:   '<rect x="3" y="5" width="18" height="11" rx="2"/><path d="M2 20h20"/>',
+  phone:    '<rect x="6" y="2.5" width="12" height="19" rx="2.5"/><path d="M11 18.5h2"/>',
+  desktop:  '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>',
+  lock:     '<rect x="4.5" y="10" width="15" height="10.5" rx="2.5"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/>',
+  vault:    '<rect x="3" y="4" width="18" height="16" rx="2.5"/><circle cx="12" cy="12" r="3.5"/><path d="M12 4v2M12 18v2"/>',
+  link:     '<path d="M10 13a5 5 0 0 0 7 0l2-2a5 5 0 0 0-7-7l-1 1"/><path d="M14 11a5 5 0 0 0-7 0l-2 2a5 5 0 0 0 7 7l1-1"/>',
+  plus:     '<path d="M12 5v14M5 12h14"/>',
+  check:    '<path d="m4 12 5 5L20 6"/>',
+  x:        '<path d="M6 6l12 12M18 6 6 18"/>',
+  file:     '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>',
+  brain:    '<path d="M9 4a3 3 0 0 0-3 3 3 3 0 0 0-1 5.8V16a3 3 0 0 0 4 2.8V4z"/><path d="M15 4a3 3 0 0 1 3 3 3 3 0 0 1 1 5.8V16a3 3 0 0 1-4 2.8V4z"/>',
+  copy:     '<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/>',
+  shield:   '<path d="M12 3 5 6v6c0 4.2 2.9 7.9 7 9 4.1-1.1 7-4.8 7-9V6z"/>',
+};
+
+function icon(name, size) {
+  const d = ICONS[name] || ICONS.file;
+  const s = size || 18;
+  return '<svg width="' + s + '" height="' + s + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
+         'stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + d + '</svg>';
+}
+
+/* =====================================================================
+   HELPERS
+   ===================================================================== */
+const $  = (s, r) => (r || document).querySelector(s);
+const $$ = (s, r) => Array.from((r || document).querySelectorAll(s));
+
+function esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g, c =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+function bytes(n) {
+  if (n < 1024) return n + " B";
+  if (n < 1048576) return (n / 1024).toFixed(1) + " KB";
+  if (n < 1073741824) return (n / 1048576).toFixed(1) + " MB";
+  return (n / 1073741824).toFixed(2) + " GB";
+}
+
+function ago(ts) {
+  const s = Math.max(0, Math.floor(Date.now() / 1000 - ts));
+  if (s < 60) return s + "s ago";
+  if (s < 3600) return Math.floor(s / 60) + "m ago";
+  if (s < 86400) return Math.floor(s / 3600) + "h ago";
+  return Math.floor(s / 86400) + "d ago";
+}
+
+/* The fingerprint chip — the signature component. Three colour bars are
+   derived deterministically from the digits, so two people comparing
+   screens match shape and colour before they read characters. */
+const FP_HUES = [4, 28, 48, 92, 140, 168, 190, 205, 220, 250, 272, 292, 312, 330, 348, 16];
+
+function fpChip(fp, large) {
+  const hex = String(fp || "").replace(/-/g, "");
+  const bars = [0, 4, 8].map(i => {
+    const h = FP_HUES[parseInt(hex[i] || "0", 16) || 0];
+    const l = 45 + (parseInt(hex[i + 1] || "0", 16) % 4) * 7;
+    return '<i style="background:hsl(' + h + ' 62% ' + l + '%)"></i>';
+  }).join("");
+  return '<span class="fp' + (large ? " fp-lg" : "") + '"><span class="fp-bars">' + bars + "</span>" + esc(fp) + "</span>";
+}
+
+function glyphFor(kind) {
+  return kind === "phone" ? "phone" : kind === "desktop" ? "desktop" : "laptop";
+}
+
+let toastTimer;
+function toast(msg) {
+  const el = $("#toast");
+  el.textContent = msg;
+  el.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.hidden = true; }, 2600);
+}
+
+function paintIcons(root) {
+  $$("i[data-icon]", root).forEach(el => {
+    el.outerHTML = icon(el.dataset.icon, Number(el.dataset.size) || 18);
+  });
+}
+
+/* =====================================================================
+   BRIDGE — the seam between this UI and link-core.
+   Every call the UI makes goes through here. In tauri mode each method
+   is one `invoke`; the command and event names are the contract in
+   docs/UI_CONTRACT.md and must match the Tauri command handlers.
+   ===================================================================== */
+const listeners = {};
+
+function emit(evt, payload) {
+  (listeners[evt] || []).forEach(fn => fn(payload));
+}
+
+function on(evt, fn) {
+  (listeners[evt] = listeners[evt] || []).push(fn);
+}
+
+const IS_TAURI = typeof window !== "undefined" && !!window.__TAURI__;
+
+/* ---------- mock backend ---------- */
+const MOCK = {
+  identity: {
+    node_id: "k51qzi5uqu5dh9ihj4p2v5sl0vzqp7m3xr8w2yn6tc4bd1gf9ea3hq7ks2mv",
+    fingerprint: "7f8a-92e1-0c4b",
+    alias: "This device",
+    kind: "laptop",
+    data_dir: "~/.local/share/mnelink",
+    api: "http://127.0.0.1:9482/v1",
+    version: "0.1.0",
+  },
+  peers: [
+    { node_id: "b2h4kx91mn3q7wr5tz8vc6jy0plf2sd4ag9ek1ub7no5xi3qm8ty6rv2wz0", fingerprint: "b2h4-kx91-mn3q", alias: "MacBook Air",     kind: "laptop",  paired: true,  online: true,  rtt: 2 },
+    { node_id: "d5rt8yu2ip6oa4sf1gh9jk3lz7xc0vb5nm8qw2er4ty6ui0op3as5df7gh", fingerprint: "d5rt-8yu2-ip6o", alias: "Workstation GPU", kind: "desktop", paired: true,  online: true,  rtt: 4 },
+    { node_id: "m9nb4vc7xz2la5ks8jd1hg6fp3ow0iu5yt7re2wq4mn6bv8cx0zl3ka5sj", fingerprint: "m9nb-4vc7-xz2l", alias: "Pixel 8 Pro",     kind: "phone",   paired: false, online: true,  rtt: null },
+  ],
+  providers: [
+    {
+      provider_id: "sovereign-vault", name: "Sovereign Vault", online: true,
+      collections: [
+        { scope: "vault/health/*",   default_visibility: "private",     items: 12 },
+        { scope: "vault/finance/*",  default_visibility: "mesh-locked", items: 5  },
+        { scope: "vault/projects/*", default_visibility: "safe",        items: 23 },
+      ],
+    },
+  ],
+  catalog: [
+    { id: "1", scope: "mace/agent/hermes-01", key: "session_handoff.md", content_hash: "b3_7f8a92e10c4b", content_size: 51200,
+      origin: "MacBook Air", visibility: "safe", provider: null, modified_at: Math.floor(Date.now()/1000) - 130, tags: ["status:completed"] },
+    { id: "2", scope: "vault/finance/q3", key: "receipts_q3.csv", content_hash: "b3_a1c4e90b22df", content_size: 884736,
+      origin: "Workstation GPU", visibility: "mesh-locked", provider: "sovereign-vault", modified_at: Math.floor(Date.now()/1000) - 900, tags: [],
+      safe_twin: { key: "receipts_q3.summary.md", content_hash: "b3_44de10a7f0cc", content_size: 2048 } },
+    { id: "3", scope: "vault/health/exams", key: "hemograma_2026.pdf", content_hash: "b3_c0ffee112233", content_size: 1258291,
+      origin: "This device", visibility: "private", provider: "sovereign-vault", modified_at: Math.floor(Date.now()/1000) - 4300, tags: [] },
+    { id: "4", scope: "mace/agent/hermes-01", key: "db_schema.rag.json", content_hash: "b3_91a0c25517ef", content_size: 14540,
+      origin: "Workstation GPU", visibility: "safe", provider: null, modified_at: Math.floor(Date.now()/1000) - 2400, tags: ["project:link"] },
+  ],
+  grants: [
+    { device: "MacBook Air", fingerprint: "b2h4-kx91-mn3q", scope: "vault/finance/*", mode: "always", granted_at: Math.floor(Date.now()/1000) - 86400 },
+  ],
+  settings: { sync_catalog: true, watch_folder: true, auto_accept_safe: false },
+};
+
+const mockBridge = {
+  mode: "mock",
+  getIdentity: async () => MOCK.identity,
+  getPeers: async () => MOCK.peers.slice(),
+  getProviders: async () => MOCK.providers.slice(),
+  getCatalog: async () => MOCK.catalog.slice().sort((a, b) => b.modified_at - a.modified_at),
+  getGrants: async () => MOCK.grants.slice(),
+  getSettings: async () => Object.assign({}, MOCK.settings),
+
+  setSetting: async (key, value) => { MOCK.settings[key] = value; return value; },
+
+  pair: async (nodeId, alias) => {
+    const p = MOCK.peers.find(x => x.node_id === nodeId);
+    if (p) { p.paired = true; if (alias) p.alias = alias; }
+    emit("peers", null);
+    return p;
+  },
+
+  unpair: async (nodeId) => {
+    const p = MOCK.peers.find(x => x.node_id === nodeId);
+    if (p) p.paired = false;
+    emit("peers", null);
+  },
+
+  revokeGrant: async (fingerprint, scope) => {
+    MOCK.grants = MOCK.grants.filter(g => !(g.fingerprint === fingerprint && g.scope === scope));
+    emit("grants", null);
+  },
+
+  /* Simulated transfer: emits progress the same shape link-core will. */
+  send: async (payload, targets) => {
+    const id = "tx_" + Math.random().toString(36).slice(2, 8);
+    targets.forEach(t => {
+      let pct = 0;
+      const rate = 9 + Math.random() * 22;
+      const tick = setInterval(() => {
+        pct = Math.min(100, pct + rate);
+        emit("transfer", { id: id, node_id: t.node_id, percent: Math.round(pct), rate_bps: 12e6 });
+        if (pct >= 100) clearInterval(tick);
+      }, 320);
+    });
+    return id;
+  },
+
+  pushContext: async (scope, key, text) => {
+    MOCK.catalog.unshift({
+      id: String(Date.now()), scope: scope, key: key,
+      content_hash: "b3_" + Math.random().toString(16).slice(2, 14),
+      content_size: new Blob([text]).size, origin: "This device",
+      visibility: "safe", provider: null,
+      modified_at: Math.floor(Date.now() / 1000), tags: ["source:manual"],
+    });
+    emit("catalog", null);
+  },
+
+  respondConsent: async (req, decision) => {
+    if (decision === "always") {
+      MOCK.grants.push({ device: req.device, fingerprint: req.fingerprint, scope: req.scope,
+                         mode: "always", granted_at: Math.floor(Date.now() / 1000) });
+      emit("grants", null);
+    }
+    return decision;
+  },
+};
+
+/* ---------- tauri backend ---------- */
+function tauriBridge() {
+  const invoke = window.__TAURI__.core.invoke;
+  const listen = window.__TAURI__.event.listen;
+
+  /* Daemon -> UI events. Payload shapes mirror link-types. */
+  listen("link://peers",    () => emit("peers", null));
+  listen("link://catalog",  () => emit("catalog", null));
+  listen("link://grants",   () => emit("grants", null));
+  listen("link://transfer", e => emit("transfer", e.payload));
+  listen("link://consent",  e => emit("consent", e.payload));
+
+  return {
+    mode: "tauri",
+    getIdentity:  () => invoke("get_identity"),
+    getPeers:     () => invoke("list_peers"),
+    getProviders: () => invoke("list_providers"),
+    getCatalog:   () => invoke("query_catalog", { scope: "*" }),
+    getGrants:    () => invoke("list_grants"),
+    getSettings:  () => invoke("get_settings"),
+    setSetting:   (key, value) => invoke("set_setting", { key: key, value: value }),
+    pair:         (nodeId, alias) => invoke("pair_device", { nodeId: nodeId, alias: alias }),
+    unpair:       (nodeId) => invoke("unpair_device", { nodeId: nodeId }),
+    revokeGrant:  (fingerprint, scope) => invoke("revoke_grant", { fingerprint: fingerprint, scope: scope }),
+    send:         (payload, targets) => invoke("send_payload", { payload: payload, targets: targets.map(t => t.node_id) }),
+    pushContext:  (scope, key, text) => invoke("push_context", { scope: scope, key: key, text: text }),
+    respondConsent: (req, decision) => invoke("respond_consent", { requestId: req.id, decision: decision }),
+  };
+}
+
+const bridge = IS_TAURI ? tauriBridge() : mockBridge;
+
+/* =====================================================================
+   STATE + NAVIGATION
+   ===================================================================== */
+const state = {
+  page: "share",
+  identity: null,
+  peers: [],
+  providers: [],
+  catalog: [],
+  grants: [],
+  settings: {},
+  transfers: {},   // node_id -> percent, for the live transfer sheet
+};
+
+const PAGES = { share: "Share", mesh: "Mesh", agents: "Agents", settings: "Settings" };
+
+function go(page) {
+  state.page = page;
+  $$(".page").forEach(p => p.classList.toggle("on", p.id === "page-" + page));
+  $$("[data-nav]").forEach(b => b.setAttribute("aria-selected", String(b.dataset.nav === page)));
+  $("#page-title").textContent = PAGES[page];
+  $("#main").scrollTop = 0;
+  if (page === "mesh") renderRadar();
+}
+
+/* =====================================================================
+   RENDERERS
+   ===================================================================== */
+function renderIdentity() {
+  const id = state.identity;
+  if (!id) return;
+
+  $("#topbar-status").textContent = state.peers.filter(p => p.paired && p.online).length + " paired online";
+
+  $("#rail-identity").innerHTML =
+    '<div class="hash" style="margin-bottom:7px;letter-spacing:.14em;text-transform:uppercase;font-size:10px">This device</div>' +
+    fpChip(id.fingerprint);
+
+  $("#identity-panel").innerHTML =
+    '<div class="row">' +
+      '<div class="glyph on" style="--accent: var(--mesh)">' + icon(glyphFor(id.kind), 19) + "</div>" +
+      '<div class="row-main">' +
+        '<div class="row-title">' + esc(id.alias) + "</div>" +
+        '<div class="row-sub">' + esc(id.node_id.slice(0, 26)) + "\u2026</div>" +
+      "</div>" +
+      '<button class="btn-icon" data-copy="' + esc(id.node_id) + '" title="Copy NodeId">' + icon("copy") + "</button>" +
+    "</div>" +
+    '<div class="field">' +
+      '<div><div class="field-label">Fingerprint</div>' +
+      '<div class="field-help">Compare this with the other screen when pairing.</div></div>' +
+      fpChip(id.fingerprint) +
+    "</div>";
+}
+
+function renderProviders() {
+  const host = $("#providers");
+  if (!state.providers.length) {
+    $("#vault-state").textContent = "not connected";
+    host.innerHTML =
+      '<div class="empty"><p>No provider is registered.<br>Start Sovereign Vault to share private items from here.</p>' +
+      '<span class="hash">waiting on 127.0.0.1:9482</span></div>';
+    return;
+  }
+
+  $("#vault-state").textContent = "connected";
+  host.innerHTML = state.providers.map(p =>
+    '<div class="provider-head">' +
+      '<div class="glyph on" style="--accent: var(--lock)">' + icon("vault", 19) + "</div>" +
+      '<div class="row-main"><div class="row-title">' + esc(p.name) + "</div>" +
+      '<div class="row-sub">' + p.collections.length + " collections \u00b7 policy set by the vault</div></div>" +
+      '<span class="dot' + (p.online ? " dot-live" : "") + '"></span>' +
+    "</div>" +
+    p.collections.map(c => {
+      const locked = c.default_visibility === "private";
+      return '<button class="coll" ' + (locked ? "disabled" : "") +
+        ' data-collection="' + esc(c.scope) + '" data-vis="' + esc(c.default_visibility) + '">' +
+        '<div class="row-main">' +
+          '<div class="row-title" style="font-family:var(--mono);font-size:13px">' + esc(c.scope) + "</div>" +
+          '<div class="field-help">' + c.items + " items \u00b7 " +
+            (locked ? "stays on this device"
+                    : c.default_visibility === "mesh-locked" ? "asks you before sending"
+                                                             : "shareable") + "</div>" +
+        "</div>" +
+        '<span class="tag" data-v="' + esc(c.default_visibility) + '">' +
+          (locked ? icon("lock", 11) : "") + esc(c.default_visibility) + "</span>" +
+      "</button>";
+    }).join("")
+  ).join("");
+}
+
+function renderDevices() {
+  const paired = state.peers.filter(p => p.paired);
+  $("#device-count").textContent = paired.length + " paired";
+
+  const host = $("#devices");
+  if (!paired.length) {
+    host.innerHTML = '<div class="empty"><p>No paired devices yet.</p>' +
+      '<button class="btn btn-key" data-nav-to="mesh">Pair a device</button></div>';
+    return;
+  }
+
+  host.innerHTML = paired.map(p =>
+    '<div class="row">' +
+      '<div class="glyph' + (p.online ? " on" : "") + '" style="--accent: var(--mesh)">' + icon(glyphFor(p.kind), 19) + "</div>" +
+      '<div class="row-main">' +
+        '<div class="row-title">' + esc(p.alias) + "</div>" +
+        '<div class="row-sub">' + (p.online ? "direct \u00b7 " + p.rtt + " ms" : "offline") + "</div>" +
+      "</div>" +
+      (p.online
+        ? '<button class="btn btn-key" data-send-to="' + esc(p.node_id) + '">Send</button>'
+        : '<span class="tag">offline</span>') +
+    "</div>"
+  ).join("");
+}
+
+function renderMesh() {
+  const paired = state.peers.filter(p => p.paired);
+  const others = state.peers.filter(p => !p.paired);
+
+  $("#paired-count").textContent = paired.filter(p => p.online).length + " online";
+
+  $("#paired-list").innerHTML = paired.length ? paired.map(p =>
+    '<div class="row">' +
+      '<div class="glyph' + (p.online ? " on" : "") + '" style="--accent: var(--mesh)">' + icon(glyphFor(p.kind), 19) + "</div>" +
+      '<div class="row-main">' +
+        '<div class="row-title">' + esc(p.alias) + "</div>" +
+        '<div style="margin-top:4px">' + fpChip(p.fingerprint) + "</div>" +
+      "</div>" +
+      '<button class="btn btn-quiet btn-danger" data-unpair="' + esc(p.node_id) + '">Unpair</button>' +
+    "</div>"
+  ).join("") : '<div class="empty"><p>Nothing paired yet. Pairing is what grants access \u2014 sharing a network does not.</p></div>';
+
+  $("#unpaired-list").innerHTML = others.length ? others.map(p =>
+    '<div class="row">' +
+      '<div class="glyph">' + icon(glyphFor(p.kind), 19) + "</div>" +
+      '<div class="row-main">' +
+        '<div class="row-title">' + esc(p.alias) + "</div>" +
+        '<div style="margin-top:4px">' + fpChip(p.fingerprint) + "</div>" +
+      "</div>" +
+      '<button class="btn" data-pair="' + esc(p.node_id) + '">Pair</button>' +
+    "</div>"
+  ).join("") : '<div class="empty"><p>No unpaired devices on this network.</p></div>';
+}
+
+function renderRadar() {
+  const host = $("#radar");
+  const w = host.clientWidth || 600;
+  const h = 250;
+  const cx = w / 2, cy = h / 2;
+  const visible = state.peers.filter(p => p.online).slice(0, 5);
+
+  let html =
+    '<svg class="radar-rings" viewBox="0 0 ' + w + " " + h + '" preserveAspectRatio="none">' +
+      '<circle cx="' + cx + '" cy="' + cy + '" r="46"/>' +
+      '<circle cx="' + cx + '" cy="' + cy + '" r="84"/>' +
+      '<circle cx="' + cx + '" cy="' + cy + '" r="118"/>' +
+    "</svg>" +
+    '<svg class="radar-sweep" viewBox="0 0 ' + w + " " + h + '" preserveAspectRatio="none">' +
+      '<line x1="' + cx + '" y1="' + cy + '" x2="' + cx + '" y2="' + (cy - 118) + '"/>' +
+    "</svg>";
+
+  html += '<div class="node self" style="left:50%;top:50%"><b>' +
+          icon(glyphFor(state.identity ? state.identity.kind : "laptop"), 19) + "</b><em>THIS DEVICE</em></div>";
+
+  visible.forEach((p, i) => {
+    const angle = (-90 + (360 / Math.max(visible.length, 1)) * i) * Math.PI / 180;
+    const radius = p.paired ? 88 : 116;
+    const x = cx + Math.cos(angle) * radius;
+    const y = cy + Math.sin(angle) * radius;
+    html += '<div class="node ' + (p.paired ? "paired" : "") + '" style="left:' + ((x / w) * 100) + "%;top:" + ((y / h) * 100) + '%">' +
+            "<b>" + icon(glyphFor(p.kind), 17) + "</b><em>" + esc(p.alias.split(" ")[0].toUpperCase()) + "</em></div>";
+  });
+
+  host.innerHTML = html;
+}
+
+function renderAgents() {
+  const id = state.identity || {};
+  const agentScopes = new Set(state.catalog.filter(e => e.scope.startsWith("mace/")).map(e => e.scope));
+
+  $("#daemon").innerHTML =
+    '<div style="display:flex;align-items:center;gap:9px">' +
+      '<span class="dot dot-live"></span>' +
+      '<span style="letter-spacing:.12em;text-transform:uppercase;font-size:10.5px;color:var(--dim)">Daemon running</span>' +
+    "</div>" +
+    "<dl>" +
+      "<dt>api</dt><dd>" + esc(id.api || "\u2014") + "</dd>" +
+      "<dt>agents</dt><dd>" + agentScopes.size + " registered</dd>" +
+      "<dt>watching</dt><dd>~/context_exchange/</dd>" +
+    "</dl>";
+
+  $("#catalog-count").textContent = state.catalog.length + " entries";
+
+  $("#catalog").innerHTML = state.catalog.length ? state.catalog.map(e => {
+    const isAgent = e.scope.startsWith("mace/");
+    const accent = isAgent ? "var(--agent)" : e.visibility === "private" ? "var(--dim)" : "var(--lock)";
+    return '<div class="entry">' +
+      '<div class="entry-top">' +
+        '<div class="glyph on" style="--accent:' + accent + '">' + icon(isAgent ? "brain" : "vault", 18) + "</div>" +
+        '<div class="row-main">' +
+          '<div class="entry-scope">' + esc(e.scope) + "</div>" +
+          '<div class="entry-key">' + esc(e.key) + "</div>" +
+        "</div>" +
+        '<span class="tag" data-v="' + esc(e.visibility) + '">' +
+          (e.visibility === "safe" ? "" : icon("lock", 11)) + esc(e.visibility) + "</span>" +
+      "</div>" +
+      (e.safe_twin
+        ? '<div class="derived">' + icon("shield", 14) +
+          "<span>Safe version available \u00b7 <span class=\"hash\">" + esc(e.safe_twin.key) + "</span></span></div>"
+        : "") +
+      '<div class="entry-meta">' +
+        '<span class="hash">' + esc(e.content_hash.slice(0, 14)) + "</span>" +
+        '<span class="hash">' + bytes(e.content_size) + "</span>" +
+        '<span class="hash">' + esc(e.origin) + "</span>" +
+        '<span class="hash" style="margin-left:auto">' + ago(e.modified_at) + "</span>" +
+      "</div>" +
+    "</div>";
+  }).join("") : '<div class="empty"><p>The catalog is empty. Agents that write to ~/context_exchange/ or POST to the local API show up here.</p></div>';
+}
+
+function renderSettings() {
+  const s = state.settings;
+
+  $("#sync-panel").innerHTML =
+    switchField("sync_catalog", "Sync the catalog", "Keep the index of what exists in step across paired devices.", s.sync_catalog) +
+    switchField("watch_folder", "Watch ~/context_exchange/", "Register files agents drop there.", s.watch_folder) +
+    switchField("auto_accept_safe", "Accept safe items without asking", "Locked items always ask, whatever this is set to.", s.auto_accept_safe);
+
+  $("#grant-count").textContent = state.grants.length + " active";
+
+  $("#grants").innerHTML = state.grants.length ? state.grants.map(g =>
+    '<div class="row">' +
+      '<div class="glyph on" style="--accent: var(--lock)">' + icon("lock", 17) + "</div>" +
+      '<div class="row-main">' +
+        '<div class="row-title" style="font-family:var(--mono);font-size:13px">' + esc(g.scope) + "</div>" +
+        '<div class="field-help">' + esc(g.device) + " \u00b7 always allowed</div>" +
+      "</div>" +
+      '<button class="btn btn-quiet btn-danger" data-revoke="' + esc(g.fingerprint) + "|" + esc(g.scope) + '">Revoke</button>' +
+    "</div>"
+  ).join("") : '<div class="empty"><p>No standing grants. Every locked item asks you each time.</p></div>';
+
+  const id = state.identity || {};
+  $("#network-panel").innerHTML =
+    '<div class="field"><div><div class="field-label">Agent API</div>' +
+      '<div class="field-help">Localhost only. Never exposed to the network.</div></div>' +
+      '<span class="hash">' + esc(id.api || "\u2014") + "</span></div>" +
+    '<div class="field"><div><div class="field-label">Data directory</div>' +
+      '<div class="field-help">Keys, trust store, catalog, blobs.</div></div>' +
+      '<span class="hash">' + esc(id.data_dir || "\u2014") + "</span></div>" +
+    '<div class="field"><div><div class="field-label">Discovery</div>' +
+      '<div class="field-help">mDNS on the local subnet. No internet relay.</div></div>' +
+      '<span class="tag" data-v="safe">local only</span></div>';
+
+  $("#about-line").textContent = "UI shell " + (id.version || "0.1.0") + " \u00b7 " + bridge.mode + " mode";
+  $("#mock-section").hidden = bridge.mode !== "mock";
+}
+
+function switchField(key, label, help, val) {
+  return '<div class="field">' +
+    "<div><div class=\"field-label\">" + esc(label) + "</div><div class=\"field-help\">" + esc(help) + "</div></div>" +
+    '<button class="switch" role="switch" data-toggle="' + key + '" aria-checked="' + (val ? "true" : "false") +
+    '" aria-label="' + esc(label) + '"></button></div>';
+}
+
+function renderAll() {
+  renderIdentity();
+  renderProviders();
+  renderDevices();
+  renderMesh();
+  renderAgents();
+  renderSettings();
+  if (state.page === "mesh") renderRadar();
+}
+
+/* =====================================================================
+   SHEETS — transfer, pairing, consent, push
+   ===================================================================== */
+let sheetEscHandler = null;
+
+function openSheet(html, onMount) {
+  const veil = $("#veil");
+  $("#sheet").innerHTML = html;
+  paintIcons($("#sheet"));
+  veil.hidden = false;
+  if (onMount) onMount($("#sheet"));
+  const focusable = $("#sheet").querySelector("button, input, textarea");
+  if (focusable) focusable.focus();
+  sheetEscHandler = e => { if (e.key === "Escape") closeSheet(); };
+  document.addEventListener("keydown", sheetEscHandler);
+}
+
+function closeSheet() {
+  $("#veil").hidden = true;
+  $("#sheet").innerHTML = "";
+  if (sheetEscHandler) document.removeEventListener("keydown", sheetEscHandler);
+  sheetEscHandler = null;
+}
+
+function sheetHead(title) {
+  return '<div class="sheet-head"><h2>' + esc(title) + "</h2>" +
+         '<button class="btn-icon" data-close aria-label="Close">' + icon("x") + "</button></div>";
+}
+
+/* ---------- Transfer: select -> confirm -> progress ---------- */
+function startTransfer(payload, preselect) {
+  const chosen = new Set(preselect ? [preselect] : []);
+  const online = state.peers.filter(p => p.paired && p.online);
+
+  function payloadCard() {
+    return '<div class="payload">' +
+      '<div class="glyph on" style="--accent: var(--transfer)">' + icon("file", 19) + "</div>" +
+      '<div class="row-main"><div class="row-title">' + esc(payload.name) + "</div>" +
+      '<div class="row-sub">' + bytes(payload.size) + " \u00b7 " + esc(payload.hash) + "</div></div></div>";
+  }
+
+  function stepSelect() {
+    openSheet(
+      sheetHead("Send to") +
+      '<div class="sheet-body">' + payloadCard() +
+        (online.length
+          ? online.map(p =>
+              '<button class="pick" data-toggle-target="' + esc(p.node_id) + '" aria-pressed="' + chosen.has(p.node_id) + '">' +
+                '<span class="pick-check">' + icon("check", 13) + "</span>" +
+                '<div class="row-main"><div class="row-title">' + esc(p.alias) + "</div>" +
+                '<div class="row-sub">direct \u00b7 ' + p.rtt + " ms</div></div>" +
+              "</button>").join("")
+          : '<div class="empty"><p>No paired device is online right now.</p></div>') +
+      "</div>" +
+      '<div class="sheet-foot"><button class="btn" data-close>Cancel</button>' +
+      '<button class="btn btn-key" data-next ' + (chosen.size ? "" : "disabled") + ">Continue</button></div>",
+      root => {
+        root.addEventListener("click", e => {
+          const btn = e.target.closest("[data-toggle-target]");
+          if (btn) {
+            const id = btn.dataset.toggleTarget;
+            chosen.has(id) ? chosen.delete(id) : chosen.add(id);
+            btn.setAttribute("aria-pressed", String(chosen.has(id)));
+            $("[data-next]", root).disabled = chosen.size === 0;
+          }
+          if (e.target.closest("[data-next]")) stepConfirm();
+        });
+      });
+  }
+
+  function stepConfirm() {
+    const targets = state.peers.filter(p => chosen.has(p.node_id));
+    openSheet(
+      sheetHead("Confirm") +
+      '<div class="sheet-body">' + payloadCard() +
+        '<div class="eyebrow" style="margin-top:0">Recipients</div>' +
+        targets.map(p =>
+          '<div class="row" style="padding-left:0;padding-right:0">' +
+            '<div class="glyph on" style="--accent: var(--mesh)">' + icon(glyphFor(p.kind), 18) + "</div>" +
+            '<div class="row-main"><div class="row-title">' + esc(p.alias) + "</div>" +
+            '<div style="margin-top:4px">' + fpChip(p.fingerprint) + "</div></div></div>").join("") +
+        '<div class="field-help" style="margin-top:14px">Sent over the local network, encrypted end to end. Nothing leaves your mesh.</div>' +
+      "</div>" +
+      '<div class="sheet-foot"><button class="btn" data-back>Back</button>' +
+      '<button class="btn btn-key" data-go>Send now</button></div>',
+      root => {
+        root.addEventListener("click", e => {
+          if (e.target.closest("[data-back]")) stepSelect();
+          if (e.target.closest("[data-go]")) stepProgress(targets);
+        });
+      });
+  }
+
+  function stepProgress(targets) {
+    targets.forEach(t => { state.transfers[t.node_id] = 0; });
+
+    openSheet(
+      sheetHead("Sending") +
+      '<div class="sheet-body">' + payloadCard() +
+        '<div id="tx-list">' + targets.map(p =>
+          '<div class="row" style="padding-left:0;padding-right:0" data-tx="' + esc(p.node_id) + '">' +
+            '<div class="glyph on" style="--accent: var(--transfer)">' + icon(glyphFor(p.kind), 18) + "</div>" +
+            '<div class="row-main"><div class="row-title">' + esc(p.alias) + "</div>" +
+              '<div class="bar" style="margin-top:8px"><i style="width:0%"></i></div></div>' +
+            '<span class="hash" data-pct style="width:44px;text-align:right">0%</span>' +
+          "</div>").join("") + "</div>" +
+      "</div>" +
+      '<div class="sheet-foot"><button class="btn btn-wide" data-close>Done</button></div>',
+      () => { bridge.send(payload, targets); });
+  }
+
+  online.length && preselect ? stepConfirm() : stepSelect();
+}
+
+/* ---------- Pairing: pick -> compare fingerprints -> confirm ---------- */
+function startPairing(preselect) {
+  const candidates = state.peers.filter(p => !p.paired);
+
+  function stepPick() {
+    openSheet(
+      sheetHead("Pair a device") +
+      '<div class="sheet-body">' +
+        '<div class="field-help" style="margin-bottom:14px">Open MneLINK on the other device so it announces itself on this network.</div>' +
+        (candidates.length
+          ? candidates.map(p =>
+              '<button class="pick" data-pick="' + esc(p.node_id) + '">' +
+                '<div class="glyph">' + icon(glyphFor(p.kind), 18) + "</div>" +
+                '<div class="row-main"><div class="row-title">' + esc(p.alias) + "</div>" +
+                '<div style="margin-top:4px">' + fpChip(p.fingerprint) + "</div></div></button>").join("")
+          : '<div class="empty"><p>Nothing new on this network yet.</p></div>') +
+      "</div>" +
+      '<div class="sheet-foot"><button class="btn btn-wide" data-close>Close</button></div>',
+      root => {
+        root.addEventListener("click", e => {
+          const b = e.target.closest("[data-pick]");
+          if (b) stepVerify(state.peers.find(p => p.node_id === b.dataset.pick));
+        });
+      });
+  }
+
+  function stepVerify(peer) {
+    openSheet(
+      sheetHead("Check both screens") +
+      '<div class="sheet-body" style="text-align:center">' +
+        '<div class="field-help" style="margin-bottom:18px">These two fingerprints must appear on both devices, in this order. If they differ, stop \u2014 something else is answering.</div>' +
+        '<div style="display:grid;gap:12px;justify-items:center">' +
+          '<div><div class="hash" style="margin-bottom:6px">THIS DEVICE</div>' + fpChip(state.identity.fingerprint, true) + "</div>" +
+          '<div style="color:var(--faint)">' + icon("link", 18) + "</div>" +
+          '<div><div class="hash" style="margin-bottom:6px">' + esc(peer.alias.toUpperCase()) + "</div>" + fpChip(peer.fingerprint, true) + "</div>" +
+        "</div>" +
+      "</div>" +
+      '<div class="sheet-foot"><button class="btn" data-back>Back</button>' +
+      '<button class="btn btn-key" data-confirm>They match</button></div>',
+      root => {
+        root.addEventListener("click", async e => {
+          if (e.target.closest("[data-back]")) stepPick();
+          if (e.target.closest("[data-confirm]")) {
+            await bridge.pair(peer.node_id, peer.alias);
+            closeSheet();
+            toast("Paired with " + peer.alias);
+            await refresh();
+          }
+        });
+      });
+  }
+
+  preselect ? stepVerify(state.peers.find(p => p.node_id === preselect)) : stepPick();
+}
+
+/* ---------- Consent: the product's defining moment ---------- */
+function askConsent(req) {
+  openSheet(
+    sheetHead("Permission needed") +
+    '<div class="consent-lede">' +
+      '<div class="glyph">' + icon("lock", 22) + "</div>" +
+      '<div style="font-size:17px;font-weight:600">' + esc(req.device) + " wants a locked item</div>" +
+      fpChip(req.fingerprint) +
+    "</div>" +
+    '<div class="sheet-body" style="padding-top:8px">' +
+      '<div class="consent-item">' +
+        '<div class="entry-scope">' + esc(req.scope) + "</div>" +
+        '<div class="entry-key">' + esc(req.key) + "</div>" +
+        '<div class="hash" style="margin-top:6px">' + bytes(req.size) + " \u00b7 " + esc(req.hash) + "</div>" +
+      "</div>" +
+      '<div class="field-help">The file has not moved. Nothing is sent unless you allow it.</div>' +
+    "</div>" +
+    '<div class="sheet-foot" style="flex-direction:column">' +
+      '<button class="btn btn-key btn-wide" data-decide="once">Allow once</button>' +
+      '<button class="btn btn-wide" data-decide="always">Always allow ' + esc(req.device) + " for " + esc(req.scope) + "</button>" +
+      '<button class="btn btn-wide btn-quiet btn-danger" data-decide="deny">Deny</button>' +
+    "</div>",
+    root => {
+      root.addEventListener("click", async e => {
+        const b = e.target.closest("[data-decide]");
+        if (!b) return;
+        const d = b.dataset.decide;
+        await bridge.respondConsent(req, d);
+        closeSheet();
+        toast(d === "deny" ? "Denied" : d === "always" ? "Allowed \u2014 grant saved" : "Allowed once");
+        await refresh();
+      });
+    });
+}
+
+/* ---------- Push manual context ---------- */
+function pushContextSheet() {
+  openSheet(
+    sheetHead("Push context") +
+    '<div class="sheet-body">' +
+      '<div class="field-help" style="margin-bottom:12px">Goes into the catalog as a safe entry any paired agent can read.</div>' +
+      '<input id="ctx-key" placeholder="note.md" style="width:100%;padding:11px 13px;margin-bottom:10px;border:1px solid var(--line);border-radius:var(--r-md);background:var(--bg-2);font-family:var(--mono);font-size:13px">' +
+      '<textarea id="ctx-body" rows="6" placeholder="Paste or type the context\u2026" style="width:100%;padding:11px 13px;border:1px solid var(--line);border-radius:var(--r-md);background:var(--bg-2);font-family:var(--mono);font-size:13px;resize:vertical"></textarea>' +
+    "</div>" +
+    '<div class="sheet-foot"><button class="btn" data-close>Cancel</button>' +
+    '<button class="btn btn-key" data-push>Push</button></div>',
+    root => {
+      root.addEventListener("click", async e => {
+        if (!e.target.closest("[data-push]")) return;
+        const key = ($("#ctx-key", root).value || "note.md").trim();
+        const body = $("#ctx-body", root).value;
+        if (!body.trim()) { toast("Add some content first"); return; }
+        await bridge.pushContext("user/manual", key, body);
+        closeSheet();
+        toast("Pushed to the catalog");
+        await refresh();
+      });
+    });
+}
+
+/* =====================================================================
+   EVENT WIRING
+   ===================================================================== */
+var pendingTarget = null;   /* device chosen before the file picker opens */
+
+document.addEventListener("click", async e => {
+  const nav = e.target.closest("[data-nav]");
+  if (nav) return go(nav.dataset.nav);
+
+  const navTo = e.target.closest("[data-nav-to]");
+  if (navTo) return go(navTo.dataset.navTo);
+
+  if (e.target.closest("[data-close]")) return closeSheet();
+  if (e.target === $("#veil")) return closeSheet();
+
+  const copy = e.target.closest("[data-copy]");
+  if (copy) {
+    try { await navigator.clipboard.writeText(copy.dataset.copy); toast("Copied"); }
+    catch (_) { toast("Copy is blocked here \u2014 select it by hand"); }
+    return;
+  }
+
+  /* "Send" on a device row: choose the payload first, then go straight
+     to confirm with that device preselected. */
+  const send = e.target.closest("[data-send-to]");
+  if (send) {
+    pendingTarget = send.dataset.sendTo;
+    $("#file-input").click();
+    return;
+  }
+
+  const coll = e.target.closest("[data-collection]");
+  if (coll && !coll.disabled) {
+    return startTransfer({
+      name: coll.dataset.collection,
+      size: 0,
+      hash: "vault collection",
+      vault: true,
+      visibility: coll.dataset.vis,
+    });
+  }
+
+  const pair = e.target.closest("[data-pair]");
+  if (pair) return startPairing(pair.dataset.pair);
+
+  const unpair = e.target.closest("[data-unpair]");
+  if (unpair) {
+    await bridge.unpair(unpair.dataset.unpair);
+    toast("Trust revoked");
+    return refresh();
+  }
+
+  const revoke = e.target.closest("[data-revoke]");
+  if (revoke) {
+    const parts = revoke.dataset.revoke.split("|");
+    await bridge.revokeGrant(parts[0], parts[1]);
+    toast("Grant revoked");
+    return refresh();
+  }
+
+  const toggle = e.target.closest("[data-toggle]");
+  if (toggle) {
+    const key = toggle.dataset.toggle;
+    const next = toggle.getAttribute("aria-checked") !== "true";
+    toggle.setAttribute("aria-checked", String(next));
+    state.settings[key] = next;
+    await bridge.setSetting(key, next);
+    return;
+  }
+
+  const themeBtn = e.target.closest("[data-theme-set]");
+  if (themeBtn) {
+    document.documentElement.dataset.theme = themeBtn.dataset.themeSet;
+    $$("#theme-seg button").forEach(b =>
+      b.setAttribute("aria-pressed", String(b === themeBtn)));
+    return;
+  }
+
+  if (e.target.closest("#btn-pair")) return startPairing();
+  if (e.target.closest("#btn-push")) return pushContextSheet();
+  if (e.target.closest("#drop")) return $("#file-input").click();
+
+  /* Mock-only controls */
+  if (e.target.closest("#sim-consent")) return mockConsent();
+  if (e.target.closest("#sim-push")) {
+    MOCK.catalog.unshift({
+      id: String(Date.now()), scope: "mace/agent/hermes-01", key: "plan_" + Math.floor(Math.random() * 900 + 100) + ".md",
+      content_hash: "b3_" + Math.random().toString(16).slice(2, 14), content_size: 4096 + Math.floor(Math.random() * 40000),
+      origin: "MacBook Air", visibility: "safe", provider: null,
+      modified_at: Math.floor(Date.now() / 1000), tags: [],
+    });
+    toast("Agent pushed context");
+    return refresh();
+  }
+  if (e.target.closest("#sim-peer")) {
+    const n = Math.random().toString(36).slice(2, 6);
+    MOCK.peers.push({
+      node_id: n + "x9q2we8rt5yu1io3pa6sd4fg7hj0kl2zx5cv8bn1mq4wr7et0yu3io6pa9s",
+      fingerprint: n + "-" + Math.random().toString(16).slice(2, 6) + "-" + Math.random().toString(16).slice(2, 6),
+      alias: "Unknown device", kind: "phone", paired: false, online: true, rtt: null,
+    });
+    toast("A device appeared on the network");
+    return refresh();
+  }
+});
+
+/* Keyboard: Enter/Space on the drop zone */
+$("#drop").addEventListener("keydown", e => {
+  if (e.key === "Enter" || e.key === " ") { e.preventDefault(); $("#file-input").click(); }
+});
+
+/* File choosing + drag and drop */
+$("#file-input").addEventListener("change", e => {
+  const f = e.target.files && e.target.files[0];
+  if (f) {
+    startTransfer(
+      { name: f.name, size: f.size, hash: "b3_" + Math.random().toString(16).slice(2, 14) },
+      pendingTarget
+    );
+  }
+  pendingTarget = null;
+  e.target.value = "";
+});
+
+["dragenter", "dragover"].forEach(ev =>
+  document.addEventListener(ev, e => { e.preventDefault(); $("#drop").classList.add("hot"); }));
+
+["dragleave", "drop"].forEach(ev =>
+  document.addEventListener(ev, e => { e.preventDefault(); $("#drop").classList.remove("hot"); }));
+
+document.addEventListener("drop", e => {
+  const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+  if (f) startTransfer({ name: f.name, size: f.size, hash: "b3_" + Math.random().toString(16).slice(2, 14) });
+});
+
+/* Live transfer progress */
+on("transfer", t => {
+  const row = document.querySelector('[data-tx="' + t.node_id + '"]');
+  if (!row) return;
+  const bar = row.querySelector(".bar i");
+  const pct = row.querySelector("[data-pct]");
+  if (bar) bar.style.width = t.percent + "%";
+  if (pct) pct.textContent = t.percent + "%";
+  if (t.percent >= 100 && pct) {
+    pct.textContent = "done";
+    pct.style.color = "var(--mesh)";
+  }
+});
+
+on("consent", askConsent);
+on("peers", () => refresh());
+on("catalog", () => refresh());
+on("grants", () => refresh());
+
+window.addEventListener("resize", () => { if (state.page === "mesh") renderRadar(); });
+
+/* =====================================================================
+   BOOT
+   ===================================================================== */
+async function refresh() {
+  const r = await Promise.all([
+    bridge.getIdentity(), bridge.getPeers(), bridge.getProviders(),
+    bridge.getCatalog(), bridge.getGrants(), bridge.getSettings(),
+  ]);
+  state.identity  = r[0];
+  state.peers     = r[1];
+  state.providers = r[2];
+  state.catalog   = r[3];
+  state.grants    = r[4];
+  state.settings  = r[5];
+  renderAll();
+}
+
+function mockConsent() {
+  emit("consent", {
+    id: "req_" + Math.random().toString(36).slice(2, 8),
+    device: "Pixel 8 Pro",
+    fingerprint: "m9nb-4vc7-xz2l",
+    scope: "vault/finance/*",
+    key: "receipts_q3.csv",
+    hash: "b3_a1c4e90b22df",
+    size: 884736,
+  });
+}
+
+(async function boot() {
+  paintIcons(document);
+
+  if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) {
+    document.documentElement.dataset.theme = "light";
+  }
+  $$("#theme-seg button").forEach(b =>
+    b.setAttribute("aria-pressed", String(b.dataset.themeSet === document.documentElement.dataset.theme)));
+
+  await refresh();
+  go("share");
+
+  /* In mock mode, fire one consent request shortly after load so the
+     defining interaction is visible without hunting for it. */
+  if (bridge.mode === "mock") setTimeout(mockConsent, 9000);
+})();
+</script>
+</body>
+</html>
