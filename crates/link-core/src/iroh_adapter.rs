@@ -15,7 +15,8 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
-use iroh::{endpoint::presets, Endpoint, EndpointId};
+use iroh::address_lookup::memory::MemoryLookup;
+use iroh::{endpoint::presets, Endpoint, EndpointAddr, EndpointId, TransportAddr};
 use iroh_mdns_address_lookup::{DiscoveryEvent as MdnsDiscoveryEvent, MdnsAddressLookup};
 use link_types::{DiscoverySource, PeerInfo};
 use tokio::sync::{broadcast, mpsc, RwLock};
@@ -25,6 +26,7 @@ use crate::discovery::{Discovery, DiscoveryEvent};
 use crate::identity::Identity;
 use crate::transport::{InboundOffer, InboundPairing, InboundSync, MeshStream, MeshTransport};
 use crate::trust::TrustStore;
+use crate::tailnet::AddressSink;
 
 // Discovery can retain stale LAN addresses while devices restart. A dial must
 // therefore fail promptly instead of leaving a pairing, transfer, or sync task
@@ -39,6 +41,7 @@ const BLOB_PROTOCOL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct IrohMesh {
     endpoint: Endpoint,
     mdns: MdnsAddressLookup,
+    sink: MemorySink,
     local_node_id: String,
     discovery: MeshDiscovery,
     trust: TrustStore,
@@ -68,10 +71,12 @@ impl IrohMesh {
             .service_name("mnelink")
             .build(endpoint.id())
             .context("building mDNS address lookup")?;
-        endpoint
+        let sink = MemorySink::new();
+        let registry = endpoint
             .address_lookup()
-            .context("getting endpoint address lookup registry")?
-            .add(mdns.clone());
+            .context("getting endpoint address lookup registry")?;
+        registry.add(mdns.clone());
+        registry.add(sink.lookup());
 
         let local_node_id = identity.node_id_string();
         let discovery = MeshDiscovery::new();
@@ -97,6 +102,7 @@ impl IrohMesh {
         Ok(Self {
             endpoint,
             mdns,
+            sink,
             local_node_id,
             discovery,
             trust,
@@ -133,6 +139,16 @@ impl IrohMesh {
 
     pub async fn fetch_blob(&self, store: &BlobStore, node_id: &str, hash: &str) -> Result<()> {
         store.download_from(&self.endpoint, node_id, hash).await
+    }
+
+    /// The sink the tailnet bridge publishes addresses through.
+    pub fn address_sink(&self) -> Arc<dyn crate::tailnet::AddressSink> {
+        Arc::new(self.sink.clone())
+    }
+
+    /// The discovery handle, so the bridge can announce tailnet peers.
+    pub fn mesh_discovery(&self) -> MeshDiscovery {
+        self.discovery.clone()
     }
 }
 
@@ -347,9 +363,51 @@ fn spawn_accept_loop(
 // ---------------------------------------------------------------------------
 
 /// Platform-neutral discovery bus fed by iroh's local-network discovery.
+#[derive(Clone)]
 pub struct MeshDiscovery {
     tx: broadcast::Sender<DiscoveryEvent>,
     known: Arc<RwLock<HashMap<String, PeerInfo>>>,
+}
+
+/// `AddressSink` over iroh's in-memory address lookup. The single place
+/// where tailnet-learned addresses cross into iroh.
+#[derive(Debug, Clone)]
+pub struct MemorySink {
+    lookup: MemoryLookup,
+}
+
+impl MemorySink {
+    fn new() -> Self {
+        Self {
+            lookup: MemoryLookup::new(),
+        }
+    }
+
+    fn lookup(&self) -> MemoryLookup {
+        self.lookup.clone()
+    }
+}
+
+impl AddressSink for MemorySink {
+    fn publish(&self, node_id: &str, addrs: Vec<std::net::SocketAddr>) {
+        // A beacon is remote input. A malformed id is dropped, never trusted
+        // and never a panic.
+        let Ok(id) = EndpointId::from_str(node_id) else {
+            tracing::debug!(node_id, "ignoring an unparseable endpoint id from a beacon");
+            return;
+        };
+        let addr = EndpointAddr::new(id).with_addrs(addrs.into_iter().map(TransportAddr::Ip));
+        // `set_` rather than `add_`, so a peer that moved to a new tailnet
+        // address does not keep accumulating stale ones.
+        self.lookup.set_endpoint_info(addr);
+    }
+
+    fn retract(&self, node_id: &str) {
+        let Ok(id) = EndpointId::from_str(node_id) else {
+            return;
+        };
+        self.lookup.remove_endpoint_info(id);
+    }
 }
 
 /// mDNS re-announces continuously. Emit only on a real change, so consumers
@@ -372,6 +430,27 @@ impl MeshDiscovery {
         Self {
             tx,
             known: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    /// Record a peer learned from a tailnet beacon. Reuses `should_emit`,
+    /// so an unchanged peer does not wake consumers on every sweep.
+    pub async fn record_tailnet_peer(&self, info: PeerInfo) {
+        let mut guard = self.known.write().await;
+        let emit = should_emit(&mut guard, &info);
+        drop(guard);
+        if emit {
+            let _ = self.tx.send(DiscoveryEvent::Seen(info));
+        }
+    }
+
+    /// Drop a peer we can no longer see.
+    pub async fn expire_peer(&self, node_id: &str) {
+        let removed = self.known.write().await.remove(node_id).is_some();
+        if removed {
+            let _ = self.tx.send(DiscoveryEvent::Expired {
+                node_id: node_id.to_string(),
+            });
         }
     }
 
@@ -568,5 +647,43 @@ mod tests {
         assert_eq!(r.push(b"done\npart"), vec![b"done".to_vec()]);
         assert!(r.push(b"ial").is_empty());
         assert_eq!(r.push(b"\n"), vec![b"partial".to_vec()]);
+    }
+
+    #[tokio::test]
+    async fn tailnet_peers_are_recorded_and_expired() {
+        let discovery = MeshDiscovery::new();
+        let mut events = discovery.subscribe();
+
+        let info = PeerInfo {
+            node_id: "peer-a".into(),
+            addrs: vec!["100.64.0.7:41641".into()],
+            source: DiscoverySource::Tailnet,
+        };
+        discovery.record_tailnet_peer(info.clone()).await;
+
+        let DiscoveryEvent::Seen(seen) = events.recv().await.unwrap() else {
+            panic!("expected Seen");
+        };
+        assert_eq!(seen.source, DiscoverySource::Tailnet);
+        assert_eq!(discovery.current_peers().await.len(), 1);
+
+        // Re-recording identical state must not wake consumers again.
+        discovery.record_tailnet_peer(info).await;
+        assert!(events.try_recv().is_err(), "unchanged state must not re-emit");
+
+        discovery.expire_peer("peer-a").await;
+        let DiscoveryEvent::Expired { node_id } = events.recv().await.unwrap() else {
+            panic!("expected Expired");
+        };
+        assert_eq!(node_id, "peer-a");
+        assert!(discovery.current_peers().await.is_empty());
+    }
+
+    #[test]
+    fn address_sink_ignores_an_unparseable_node_id() {
+        let sink = MemorySink::new();
+        // Must not panic — a hostile or buggy beacon can send anything.
+        sink.publish("not-a-valid-endpoint-id", vec!["100.64.0.7:41641".parse().unwrap()]);
+        sink.retract("not-a-valid-endpoint-id");
     }
 }

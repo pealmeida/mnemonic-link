@@ -212,6 +212,8 @@ pub struct PeerInfo {
 pub enum DiscoverySource {
     Mdns,
     Manual,
+    /// Learned from a peer's identity beacon over the user's tailnet.
+    Tailnet,
 }
 
 /// A peer the user has explicitly paired with (persisted in
