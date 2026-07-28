@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use iroh::{endpoint::presets, Endpoint, EndpointId};
 use iroh_mdns_address_lookup::{DiscoveryEvent as MdnsDiscoveryEvent, MdnsAddressLookup};
@@ -24,6 +24,15 @@ use crate::discovery::{Discovery, DiscoveryEvent};
 use crate::identity::Identity;
 use crate::transport::{InboundOffer, InboundPairing, MeshStream, MeshTransport};
 use crate::trust::TrustStore;
+
+// Discovery can retain stale LAN addresses while devices restart. A dial must
+// therefore fail promptly instead of leaving a pairing, transfer, or sync task
+// pending forever.
+const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+
+// A blob handler is ancillary to pairing. If its actor is already stuck, do
+// not let teardown keep the pairing task alive indefinitely.
+const BLOB_PROTOCOL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Live iroh endpoint + discovery state + trust-gated accept loop.
 pub struct IrohMesh {
@@ -103,7 +112,15 @@ impl IrohMesh {
             ..
         } = self;
         accept_task.abort();
-        blob_protocol.shutdown().await;
+        // The accept loop owns clones of the blob protocol. Wait until its
+        // cancellation has released them before shutting the store down.
+        let _ = accept_task.await;
+        if tokio::time::timeout(BLOB_PROTOCOL_SHUTDOWN_TIMEOUT, blob_protocol.shutdown())
+            .await
+            .is_err()
+        {
+            tracing::warn!("timed out shutting down blob protocol");
+        }
         drop(mdns);
         endpoint.close().await;
         Ok(())
@@ -131,10 +148,15 @@ impl MeshTransport for IrohMesh {
             bail!("refusing to dial untrusted peer {node_id}; pair it first");
         }
         let target = EndpointId::from_str(node_id).context("invalid EndpointId")?;
-        let conn = self
-            .endpoint
-            .connect(target, alpn)
+        let fingerprint = crate::identity::fingerprint_of(&target);
+        let conn = tokio::time::timeout(DIAL_TIMEOUT, self.endpoint.connect(target, alpn))
             .await
+            .map_err(|_| {
+                anyhow!(
+                    "could not reach {fingerprint} within {}s; is the device on this network and running `link pair --listen`?",
+                    DIAL_TIMEOUT.as_secs()
+                )
+            })?
             .context("connecting to peer")?;
         let (send, recv) = conn.open_bi().await.context("opening bi-stream")?;
         Ok(Box::new(IrohStream {
@@ -146,11 +168,19 @@ impl MeshTransport for IrohMesh {
 
     async fn open_pairing(&self, node_id: &str) -> Result<Box<dyn MeshStream>> {
         let target = EndpointId::from_str(node_id).context("invalid EndpointId")?;
-        let conn = self
-            .endpoint
-            .connect(target, crate::alpn::PAIR)
-            .await
-            .context("connecting to peer for pairing")?;
+        let fingerprint = crate::identity::fingerprint_of(&target);
+        let conn = tokio::time::timeout(
+            DIAL_TIMEOUT,
+            self.endpoint.connect(target, crate::alpn::PAIR),
+        )
+        .await
+        .map_err(|_| {
+            anyhow!(
+                "could not reach {fingerprint} within {}s; is the device on this network and running `link pair --listen`?",
+                DIAL_TIMEOUT.as_secs()
+            )
+        })?
+        .context("connecting to peer for pairing")?;
         let (send, recv) = conn.open_bi().await.context("opening pairing bi-stream")?;
         Ok(Box::new(IrohStream {
             send,

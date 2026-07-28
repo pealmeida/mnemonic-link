@@ -6,6 +6,8 @@
 //! dynamic dispatch, and no path that writes the trust store without an
 //! explicit local confirmation.
 
+use std::time::Duration;
+
 use anyhow::{Context, Result};
 use link_types::TrustedPeer;
 use serde::{Deserialize, Serialize};
@@ -13,6 +15,10 @@ use serde::{Deserialize, Serialize};
 use crate::identity::fingerprint_of_str;
 use crate::transport::{InboundPairing, MeshTransport};
 use crate::LinkNode;
+
+// Pairing runs before trust exists, so a broken or hostile peer must not be
+// able to hold either side's task indefinitely after a connection is made.
+pub const PAIRING_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -51,6 +57,25 @@ pub async fn initiate(
         return Ok(None);
     }
 
+    match tokio::time::timeout(
+        PAIRING_HANDSHAKE_TIMEOUT,
+        initiate_handshake(node, target, alias),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => anyhow::bail!(
+            "pairing handshake with {fingerprint} timed out after {}s; try pairing again",
+            PAIRING_HANDSHAKE_TIMEOUT.as_secs()
+        ),
+    }
+}
+
+async fn initiate_handshake(
+    node: &LinkNode,
+    target: &str,
+    alias: &str,
+) -> Result<Option<TrustedPeer>> {
     let mut stream = node.mesh.open_pairing(target).await?;
     if let Err(err) = stream
         .send(&encode(&PairMessage::Hello {
@@ -104,6 +129,27 @@ pub async fn initiate(
 /// Responder half. `confirm` is handed the initiator's fingerprint and the
 /// alias it announced.
 pub async fn respond(
+    node: &LinkNode,
+    inbound: InboundPairing,
+    alias: &str,
+    confirm: impl FnOnce(&str, &str) -> bool,
+) -> Result<Option<TrustedPeer>> {
+    let peer_id = inbound.node_id.clone();
+    match tokio::time::timeout(
+        PAIRING_HANDSHAKE_TIMEOUT,
+        respond_handshake(node, inbound, alias, confirm),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => anyhow::bail!(
+            "pairing handshake with {peer_id} timed out after {}s; try pairing again",
+            PAIRING_HANDSHAKE_TIMEOUT.as_secs()
+        ),
+    }
+}
+
+async fn respond_handshake(
     node: &LinkNode,
     inbound: InboundPairing,
     alias: &str,

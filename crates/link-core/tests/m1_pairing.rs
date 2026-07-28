@@ -4,6 +4,7 @@ use anyhow::Result;
 use link_core::transport::MeshTransport;
 use link_core::{
     alpn,
+    identity::Identity,
     pairing::{encode, PairMessage},
     Config, LinkNode,
 };
@@ -35,6 +36,8 @@ async fn pairing_alpn_is_accepted_from_an_untrusted_peer() -> Result<()> {
         .expect("pairing channel closed");
     assert_eq!(got.node_id, a.identity.node_id_string());
 
+    stream.close().await?;
+    got.stream.close().await?;
     a.shutdown().await?;
     b.shutdown().await?;
     Ok(())
@@ -58,8 +61,39 @@ async fn non_pairing_alpn_is_still_dropped_when_untrusted() -> Result<()> {
         Err(_) => panic!("untrusted SYNC connection was not dropped"),
     }
 
+    let _ = stream.close().await;
     a.shutdown().await?;
     b.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pairing_dial_to_an_unreachable_node_id_times_out() -> Result<()> {
+    let (root, _cleanup) = common::temp_root();
+    let node = LinkNode::start(Config::at(root.join("node"))).await?;
+    // Generate a valid EndpointId without starting its endpoint, so mDNS has
+    // no route for it and iroh's dial would otherwise keep retrying.
+    let unreachable = Identity::load_or_create(&root.join("unreachable-identity.key"))?;
+
+    let result = timeout(
+        Duration::from_secs(15),
+        link_core::pairing::initiate(
+            &node,
+            &unreachable.node_id_string(),
+            "node",
+            |_fp| true,
+        ),
+    )
+    .await
+    .expect("pairing dial must finish within the test deadline");
+    let err = result.expect_err("unreachable pairing target must time out");
+    assert!(
+        err.to_string().contains("could not reach"),
+        "dial timeout should be distinguishable from a refusal: {err:#}"
+    );
+    assert!(err.to_string().contains("within 10s"));
+
+    node.shutdown().await?;
     Ok(())
 }
 
@@ -74,7 +108,8 @@ async fn both_sides_confirming_pairs_both_trust_stores() -> Result<()> {
     let b_id = b.identity.node_id_string();
     let responder = tokio::spawn(async move {
         let req = inbound.recv().await.expect("pairing request");
-        link_core::pairing::respond(&b, req, "node-b", |_fp, _alias| true).await
+        let paired = link_core::pairing::respond(&b, req, "node-b", |_fp, _alias| true).await;
+        (paired, b)
     });
 
     let paired = link_core::pairing::initiate(&a, &b_id, "node-a", |_fp| true).await?;
@@ -82,8 +117,12 @@ async fn both_sides_confirming_pairs_both_trust_stores() -> Result<()> {
     assert_eq!(peer.node_id, b_id);
     assert!(a.trust.is_trusted(&b_id));
 
-    let responder_peer = responder.await??.expect("responder should have paired");
+    let (responder_paired, b) = responder.await?;
+    let responder_peer = responder_paired?.expect("responder should have paired");
     assert_eq!(responder_peer.node_id, a.identity.node_id_string());
+
+    a.shutdown().await?;
+    b.shutdown().await?;
     Ok(())
 }
 
@@ -110,5 +149,8 @@ async fn a_responder_refusal_leaves_both_trust_stores_empty() -> Result<()> {
     let (out, b) = responder.await?;
     assert!(out?.is_none());
     assert!(!b.trust.is_trusted(&a_id), "refusal must not write trust");
+
+    a.shutdown().await?;
+    b.shutdown().await?;
     Ok(())
 }

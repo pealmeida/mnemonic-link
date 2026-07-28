@@ -119,6 +119,11 @@ impl LinkNode {
 
     /// Gracefully shut down the transport.
     pub async fn shutdown(self) -> Result<()> {
-        self.mesh.shutdown().await
+        let Self { mesh, blobs, .. } = self;
+        // The mesh's blob protocol is the last store owner after its accept
+        // task is cancelled. Drop the application handle first so protocol
+        // shutdown can terminate its actor cleanly.
+        drop(blobs);
+        mesh.shutdown().await
     }
 }
