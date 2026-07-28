@@ -116,7 +116,9 @@ mod tests {
         assert_eq!(reloaded.list()[0].alias, "MacBook Air");
 
         reloaded.remove("abc").unwrap();
-        assert!(!TrustStore::load_or_default(&path).unwrap().is_trusted("abc"));
+        assert!(!TrustStore::load_or_default(&path)
+            .unwrap()
+            .is_trusted("abc"));
         std::fs::remove_dir_all(dir).ok();
     }
 }

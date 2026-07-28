@@ -366,7 +366,9 @@ mod tests {
     fn an_unknown_token_is_refused() {
         let (reg, _g) = registry();
         reg.register(manifest("alpha")).unwrap();
-        assert!(reg.authorize("not-a-real-token", "vault/alpha/notes/work").is_none());
+        assert!(reg
+            .authorize("not-a-real-token", "vault/alpha/notes/work")
+            .is_none());
         assert!(reg.authorize("", "vault/alpha/notes/work").is_none());
     }
 
@@ -396,7 +398,11 @@ mod tests {
 
         // And a request *below* the ceiling is always honoured.
         let auth = reg
-            .authorize_push(&token, "vault/alpha/notes/work", Some(Visibility::MeshLocked))
+            .authorize_push(
+                &token,
+                "vault/alpha/notes/work",
+                Some(Visibility::MeshLocked),
+            )
             .unwrap();
         assert_eq!(auth.visibility(), Visibility::MeshLocked);
     }
@@ -534,8 +540,10 @@ mod tests {
                     .unwrap()
                     .as_nanos();
                 let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
-                let dir = std::env::temp_dir()
-                    .join(format!("mnelink-provider-{}-{nanos}-{sequence}", std::process::id()));
+                let dir = std::env::temp_dir().join(format!(
+                    "mnelink-provider-{}-{nanos}-{sequence}",
+                    std::process::id()
+                ));
                 std::fs::create_dir_all(&dir).unwrap();
                 Self(dir)
             }

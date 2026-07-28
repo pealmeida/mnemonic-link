@@ -237,8 +237,7 @@ mod tests {
         let beacon = Beacon::bind("127.0.0.1:0".parse().unwrap(), identity())
             .await
             .unwrap();
-        let response =
-            raw_request(beacon.local_addr(), "POST /identity HTTP/1.0\r\n\r\n").await;
+        let response = raw_request(beacon.local_addr(), "POST /identity HTTP/1.0\r\n\r\n").await;
         assert!(response.starts_with("HTTP/1.0 404"), "got: {response}");
     }
 
@@ -248,8 +247,11 @@ mod tests {
             .await
             .unwrap();
         let long = "a".repeat(MAX_REQUEST_BYTES * 2);
-        let response =
-            raw_request(beacon.local_addr(), &format!("GET /{long} HTTP/1.0\r\n\r\n")).await;
+        let response = raw_request(
+            beacon.local_addr(),
+            &format!("GET /{long} HTTP/1.0\r\n\r\n"),
+        )
+        .await;
         assert!(!response.contains('{'), "got: {response}");
     }
 

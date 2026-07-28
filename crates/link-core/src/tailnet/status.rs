@@ -271,10 +271,16 @@ mod tests {
         let TailnetStatus::Running(view) = parse_status(RUNNING).unwrap() else {
             panic!("expected Running");
         };
-        assert_eq!(view.self_addrs[0], "100.101.102.103".parse::<IpAddr>().unwrap());
+        assert_eq!(
+            view.self_addrs[0],
+            "100.101.102.103".parse::<IpAddr>().unwrap()
+        );
         assert_eq!(view.peers.len(), 1, "the offline phone must be dropped");
         assert_eq!(view.peers[0].hostname, "studio");
-        assert_eq!(view.peers[0].addrs, vec!["100.64.0.7".parse::<IpAddr>().unwrap()]);
+        assert_eq!(
+            view.peers[0].addrs,
+            vec!["100.64.0.7".parse::<IpAddr>().unwrap()]
+        );
     }
 
     #[test]
@@ -282,7 +288,9 @@ mod tests {
         let json = r#"{"BackendState":"Stopped","Self":null,"Peer":null}"#;
         assert_eq!(
             parse_status(json).unwrap(),
-            TailnetStatus::Inactive { reason: "Stopped".into() }
+            TailnetStatus::Inactive {
+                reason: "Stopped".into()
+            }
         );
     }
 
@@ -291,7 +299,9 @@ mod tests {
         let json = r#"{"BackendState":"NeedsLogin"}"#;
         assert_eq!(
             parse_status(json).unwrap(),
-            TailnetStatus::Inactive { reason: "NeedsLogin".into() }
+            TailnetStatus::Inactive {
+                reason: "NeedsLogin".into()
+            }
         );
     }
 
@@ -312,7 +322,10 @@ mod tests {
         let TailnetStatus::Running(view) = parse_status(json).unwrap() else {
             panic!("expected Running");
         };
-        assert!(view.peers.is_empty(), "a peer with no address is unreachable");
+        assert!(
+            view.peers.is_empty(),
+            "a peer with no address is unreachable"
+        );
     }
 
     #[test]
@@ -324,7 +337,10 @@ mod tests {
                 "100.64.0.9".parse().unwrap(),
             ],
         };
-        assert_eq!(peer.preferred_addr().unwrap(), "100.64.0.9".parse::<IpAddr>().unwrap());
+        assert_eq!(
+            peer.preferred_addr().unwrap(),
+            "100.64.0.9".parse::<IpAddr>().unwrap()
+        );
     }
 
     /// The Windows executable needs its suffix, or a PATH search finds

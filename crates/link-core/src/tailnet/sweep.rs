@@ -210,7 +210,10 @@ mod tests {
         assert!(matches!(&outcomes[0], SweepOutcome::Seen(id, _) if id.endpoint_id == "peer-a"));
         let published = sink.published.lock().unwrap();
         assert_eq!(published[0].0, "peer-a");
-        assert_eq!(published[0].1, vec!["100.64.0.7:41641".parse::<SocketAddr>().unwrap()]);
+        assert_eq!(
+            published[0].1,
+            vec!["100.64.0.7:41641".parse::<SocketAddr>().unwrap()]
+        );
     }
 
     #[tokio::test]
@@ -296,12 +299,17 @@ mod tests {
             fingerprint: "0000-0000-0000".into(),
             quic_addrs: vec!["not-an-address".into()],
         };
-        let beacon = Beacon::bind("127.0.0.1:0".parse().unwrap(), bad).await.unwrap();
+        let beacon = Beacon::bind("127.0.0.1:0".parse().unwrap(), bad)
+            .await
+            .unwrap();
         let sink = Arc::new(RecordingSink::default());
         let mut state = SweepState::with_port(sink.clone(), beacon.local_addr().port());
 
         let outcomes = state.sweep_once(&view_pointing_at(&beacon)).await;
-        assert!(outcomes.is_empty(), "a peer with no usable address is not reachable");
+        assert!(
+            outcomes.is_empty(),
+            "a peer with no usable address is not reachable"
+        );
         assert!(sink.published.lock().unwrap().is_empty());
     }
 }

@@ -246,7 +246,10 @@ mod tests {
     #[tokio::test]
     async fn availability_reports_a_missing_binary() {
         let bridge = bridge(TailnetStatus::NotInstalled);
-        assert_eq!(bridge.availability().await, TailnetAvailability::NotInstalled);
+        assert_eq!(
+            bridge.availability().await,
+            TailnetAvailability::NotInstalled
+        );
     }
 
     #[tokio::test]

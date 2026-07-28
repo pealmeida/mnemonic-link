@@ -24,9 +24,9 @@ use tokio::sync::{broadcast, mpsc, RwLock};
 use crate::blobs::{BlobProtocol, BlobStore};
 use crate::discovery::{Discovery, DiscoveryEvent};
 use crate::identity::Identity;
+use crate::tailnet::AddressSink;
 use crate::transport::{InboundOffer, InboundPairing, InboundSync, MeshStream, MeshTransport};
 use crate::trust::TrustStore;
-use crate::tailnet::AddressSink;
 
 // Discovery can retain stale LAN addresses while devices restart. A dial must
 // therefore fail promptly instead of leaving a pairing, transfer, or sync task
@@ -719,7 +719,10 @@ mod tests {
 
         // Re-recording identical state must not wake consumers again.
         discovery.record_tailnet_peer(info).await;
-        assert!(events.try_recv().is_err(), "unchanged state must not re-emit");
+        assert!(
+            events.try_recv().is_err(),
+            "unchanged state must not re-emit"
+        );
 
         discovery.expire_peer("peer-a").await;
         let DiscoveryEvent::Expired { node_id } = events.recv().await.unwrap() else {
@@ -754,11 +757,13 @@ mod tests {
 
         let peers = discovery.current_peers().await;
         assert_eq!(peers.len(), 1, "two sources are still one device");
-        assert_eq!(peers[0].addrs.len(), 2, "both paths are offered to the dialler");
+        assert_eq!(
+            peers[0].addrs.len(),
+            2,
+            "both paths are offered to the dialler"
+        );
 
-        discovery
-            .expire_from("peer-a", DiscoverySource::Mdns)
-            .await;
+        discovery.expire_from("peer-a", DiscoverySource::Mdns).await;
         let peers = discovery.current_peers().await;
         assert_eq!(peers.len(), 1, "still reachable over the tailnet");
         assert_eq!(peers[0].addrs, vec!["100.64.0.7:41641".to_string()]);
@@ -806,7 +811,10 @@ mod tests {
     fn address_sink_ignores_an_unparseable_node_id() {
         let sink = MemorySink::new();
         // Must not panic — a hostile or buggy beacon can send anything.
-        sink.publish("not-a-valid-endpoint-id", vec!["100.64.0.7:41641".parse().unwrap()]);
+        sink.publish(
+            "not-a-valid-endpoint-id",
+            vec!["100.64.0.7:41641".parse().unwrap()],
+        );
         sink.retract("not-a-valid-endpoint-id");
     }
 }
