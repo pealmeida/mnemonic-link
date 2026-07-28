@@ -16,8 +16,23 @@ use serde::Deserialize;
 /// How long `tailscale status` may take before we kill it.
 const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Where a `tailscale` binary might live. The macOS App Store build does
-/// not put itself on `PATH`, so the bundle path is checked explicitly.
+/// The executable's name on this platform. Windows needs the `.exe`
+/// suffix, or joining it onto a `PATH` entry finds nothing and the bridge
+/// reports "not installed" on a machine where Tailscale is running.
+#[cfg(windows)]
+const BINARY_NAME: &str = "tailscale.exe";
+#[cfg(not(windows))]
+const BINARY_NAME: &str = "tailscale";
+
+/// Where a `tailscale` binary might live when it is not on `PATH`. The
+/// macOS App Store build does not add itself, and the Windows installer
+/// only updates `PATH` for shells started after installation.
+#[cfg(windows)]
+const BINARY_CANDIDATES: &[&str] = &[
+    r"C:\Program Files\Tailscale\tailscale.exe",
+    r"C:\Program Files (x86)\Tailscale\tailscale.exe",
+];
+#[cfg(not(windows))]
 const BINARY_CANDIDATES: &[&str] = &[
     "/usr/local/bin/tailscale",
     "/opt/homebrew/bin/tailscale",
@@ -169,7 +184,7 @@ fn find_binary() -> Option<PathBuf> {
     // `PATH` first, so a user-managed install wins over a bundled one.
     if let Ok(path) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path) {
-            let candidate = dir.join("tailscale");
+            let candidate = dir.join(BINARY_NAME);
             if is_executable(&candidate) {
                 return Some(candidate);
             }
@@ -310,6 +325,24 @@ mod tests {
             ],
         };
         assert_eq!(peer.preferred_addr().unwrap(), "100.64.0.9".parse::<IpAddr>().unwrap());
+    }
+
+    /// The Windows executable needs its suffix, or a PATH search finds
+    /// nothing and the bridge reports "not installed" on a machine where
+    /// Tailscale is running perfectly.
+    #[test]
+    fn the_binary_name_carries_the_platform_suffix() {
+        if cfg!(windows) {
+            assert_eq!(BINARY_NAME, "tailscale.exe");
+        } else {
+            assert_eq!(BINARY_NAME, "tailscale");
+        }
+        assert!(
+            BINARY_CANDIDATES
+                .iter()
+                .all(|p| p.ends_with(BINARY_NAME) || p.ends_with("Tailscale")),
+            "every fallback path must point at this platform's executable"
+        );
     }
 
     #[test]
