@@ -51,6 +51,17 @@ enum Command {
         #[arg(long, default_value = "unnamed-device")]
         alias: String,
     },
+    /// Send a file to a paired device.
+    Send {
+        path: PathBuf,
+        /// Alias or NodeId of the destination device.
+        target: String,
+    },
+    /// Receive files into a directory until interrupted.
+    Receive {
+        #[arg(long, default_value = "./received")]
+        dest: PathBuf,
+    },
     /// Manage the trust store.
     Trust {
         #[command(subcommand)]
@@ -124,7 +135,11 @@ async fn main() -> Result<()> {
                     println!("no peers discovered (yet) — is another node running on this LAN?");
                 }
                 for p in peers {
-                    let trusted = if node.trust.is_trusted(&p.node_id) { "trusted" } else { "unpaired" };
+                    let trusted = if node.trust.is_trusted(&p.node_id) {
+                        "trusted"
+                    } else {
+                        "unpaired"
+                    };
                     println!("{}  [{}]  {}", p.node_id, trusted, p.addrs.join(", "));
                 }
             }
@@ -174,6 +189,23 @@ async fn main() -> Result<()> {
                     Some(peer) => println!("paired: {} as \"{}\"", peer.node_id, peer.alias),
                     None => println!("pairing refused"),
                 }
+            }
+            node.shutdown().await?;
+        }
+
+        Command::Send { path, target } => {
+            let node = LinkNode::start(config).await?;
+            let hash = link_core::transfer::send_file(&node, &target, &path).await?;
+            println!("sent {} as {hash}", path.display());
+            node.shutdown().await?;
+        }
+
+        Command::Receive { dest } => {
+            let node = LinkNode::start(config).await?;
+            println!("receiving into {} - ctrl-c to stop", dest.display());
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                res = link_core::transfer::accept_offers(&node, &dest) => res?,
             }
             node.shutdown().await?;
         }

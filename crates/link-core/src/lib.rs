@@ -9,11 +9,13 @@
 //! swappable per platform (e.g. Bonjour-based discovery on iOS) and keeps
 //! iroh version churn contained in a single module.
 
-pub mod discovery;
+pub mod blobs;
 pub mod catalog;
+pub mod discovery;
 pub mod identity;
 pub mod iroh_adapter;
 pub mod pairing;
+pub mod transfer;
 pub mod transport;
 pub mod trust;
 
@@ -29,7 +31,9 @@ pub mod alpn {
 
     /// MDCE catalog sync (vector-clock summary + delta exchange). M2.
     pub const SYNC: &[u8] = b"mnelink/sync/1";
-    // Blob transfer uses iroh-blobs' own ALPN; no custom id needed.
+
+    /// File-transfer offer stream. Blob bytes still move over iroh-blobs.
+    pub const SEND: &[u8] = b"mnelink/send/1";
 }
 
 /// Resolved filesystem layout for a MneLINK node.
@@ -69,6 +73,10 @@ impl Config {
     pub fn catalog_path(&self) -> PathBuf {
         self.data_dir.join("catalog.db")
     }
+
+    pub fn blob_path(&self) -> PathBuf {
+        self.data_dir.join("blobs")
+    }
 }
 
 /// A running MneLINK node: identity + trust store + transport.
@@ -79,6 +87,7 @@ pub struct LinkNode {
     pub config: Config,
     pub identity: identity::Identity,
     pub trust: trust::TrustStore,
+    pub blobs: blobs::BlobStore,
     pub mesh: iroh_adapter::IrohMesh,
 }
 
@@ -90,7 +99,8 @@ impl LinkNode {
 
         let identity = identity::Identity::load_or_create(&config.key_path())?;
         let trust = trust::TrustStore::load_or_default(&config.trust_path())?;
-        let mesh = iroh_adapter::IrohMesh::spawn(&identity, trust.clone()).await?;
+        let blobs = blobs::BlobStore::open(&config.blob_path()).await?;
+        let mesh = iroh_adapter::IrohMesh::spawn(&identity, trust.clone(), blobs.clone()).await?;
 
         tracing::info!(
             node_id = %identity.node_id_string(),
@@ -102,6 +112,7 @@ impl LinkNode {
             config,
             identity,
             trust,
+            blobs,
             mesh,
         })
     }

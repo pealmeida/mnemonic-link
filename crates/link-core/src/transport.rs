@@ -15,6 +15,12 @@ pub struct InboundPairing {
     pub stream: Box<dyn MeshStream>,
 }
 
+/// An inbound file-transfer offer from a trusted peer.
+pub struct InboundOffer {
+    pub node_id: String,
+    pub stream: Box<dyn MeshStream>,
+}
+
 /// A bidirectional byte stream to a trusted peer, opened under a given
 /// ALPN (see `crate::alpn`).
 #[async_trait]
@@ -43,4 +49,7 @@ pub trait MeshTransport: Send + Sync {
 
     /// Take the inbound pairing receiver. Returns `None` if already taken.
     fn inbound_pairing(&self) -> Option<tokio::sync::mpsc::Receiver<InboundPairing>>;
+
+    /// Take the inbound transfer-offer receiver. Returns `None` if already taken.
+    fn inbound_offers(&self) -> Option<tokio::sync::mpsc::Receiver<InboundOffer>>;
 }

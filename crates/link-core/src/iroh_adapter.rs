@@ -18,9 +18,10 @@ use iroh_mdns_address_lookup::{DiscoveryEvent as MdnsDiscoveryEvent, MdnsAddress
 use link_types::{DiscoverySource, PeerInfo};
 use tokio::sync::{broadcast, mpsc, RwLock};
 
+use crate::blobs::{BlobProtocol, BlobStore};
 use crate::discovery::{Discovery, DiscoveryEvent};
 use crate::identity::Identity;
-use crate::transport::{InboundPairing, MeshStream, MeshTransport};
+use crate::transport::{InboundOffer, InboundPairing, MeshStream, MeshTransport};
 use crate::trust::TrustStore;
 
 /// Live iroh endpoint + discovery state + trust-gated accept loop.
@@ -31,11 +32,13 @@ pub struct IrohMesh {
     discovery: MeshDiscovery,
     trust: TrustStore,
     pairing_rx: Mutex<Option<mpsc::Receiver<InboundPairing>>>,
+    offers_rx: Mutex<Option<mpsc::Receiver<InboundOffer>>>,
+    blob_protocol: BlobProtocol,
     accept_task: tokio::task::JoinHandle<()>,
 }
 
 impl IrohMesh {
-    pub async fn spawn(identity: &Identity, trust: TrustStore) -> Result<Self> {
+    pub async fn spawn(identity: &Identity, trust: TrustStore, blobs: BlobStore) -> Result<Self> {
         // Local-network (mDNS/swarm) discovery only. `presets::Minimal`
         // avoids the n0 relay/DNS defaults; mDNS is registered below.
         let endpoint = Endpoint::builder(presets::Minimal)
@@ -43,6 +46,8 @@ impl IrohMesh {
             .alpns(vec![
                 crate::alpn::SYNC.to_vec(),
                 crate::alpn::PAIR.to_vec(),
+                crate::alpn::SEND.to_vec(),
+                crate::blobs::IROH_BLOBS_ALPN.to_vec(),
             ])
             .bind()
             .await
@@ -62,10 +67,18 @@ impl IrohMesh {
         discovery.spawn_ingest(mdns.clone());
 
         let (pairing_tx, pairing_rx) = mpsc::channel(8);
+        let (offers_tx, offers_rx) = mpsc::channel(8);
+        let blob_protocol = blobs.protocol();
 
         // Accept loop: drop anything from an untrusted EndpointId before the
         // application ever sees it, except the pairing ALPN carve-out.
-        let accept_task = spawn_accept_loop(endpoint.clone(), trust.clone(), pairing_tx);
+        let accept_task = spawn_accept_loop(
+            endpoint.clone(),
+            trust.clone(),
+            pairing_tx,
+            offers_tx,
+            blob_protocol.clone(),
+        );
 
         Ok(Self {
             endpoint,
@@ -74,6 +87,8 @@ impl IrohMesh {
             discovery,
             trust,
             pairing_rx: Mutex::new(Some(pairing_rx)),
+            offers_rx: Mutex::new(Some(offers_rx)),
+            blob_protocol,
             accept_task,
         })
     }
@@ -83,12 +98,18 @@ impl IrohMesh {
             endpoint,
             mdns,
             accept_task,
+            blob_protocol,
             ..
         } = self;
         accept_task.abort();
+        blob_protocol.shutdown().await;
         drop(mdns);
         endpoint.close().await;
         Ok(())
+    }
+
+    pub async fn fetch_blob(&self, store: &BlobStore, node_id: &str, hash: &str) -> Result<()> {
+        store.download_from(&self.endpoint, node_id, hash).await
     }
 }
 
@@ -140,17 +161,25 @@ impl MeshTransport for IrohMesh {
     fn inbound_pairing(&self) -> Option<mpsc::Receiver<InboundPairing>> {
         self.pairing_rx.lock().unwrap().take()
     }
+
+    fn inbound_offers(&self) -> Option<mpsc::Receiver<InboundOffer>> {
+        self.offers_rx.lock().unwrap().take()
+    }
 }
 
 fn spawn_accept_loop(
     endpoint: Endpoint,
     trust: TrustStore,
     pairing_tx: mpsc::Sender<InboundPairing>,
+    offers_tx: mpsc::Sender<InboundOffer>,
+    blob_protocol: BlobProtocol,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         while let Some(incoming) = endpoint.accept().await {
             let trust = trust.clone();
             let pairing_tx = pairing_tx.clone();
+            let offers_tx = offers_tx.clone();
+            let blob_protocol = blob_protocol.clone();
             tokio::spawn(async move {
                 let connecting = match incoming.accept() {
                     Ok(c) => c,
@@ -170,6 +199,8 @@ fn spawn_accept_loop(
                 // Verified against iroh 1.0.3: `Connection::alpn()` returns
                 // `&[u8]`, not an Option. Compare it directly.
                 let is_pairing = conn.alpn() == crate::alpn::PAIR;
+                let is_send = conn.alpn() == crate::alpn::SEND;
+                let is_blob = conn.alpn() == crate::blobs::IROH_BLOBS_ALPN;
 
                 if !is_pairing && !trust.is_trusted(&remote) {
                     tracing::warn!(peer = %remote, "dropping connection from untrusted peer");
@@ -200,6 +231,35 @@ fn spawn_accept_loop(
                     // request rather than let an unpaired peer make us block.
                     if pairing_tx.try_send(inbound).is_err() {
                         tracing::warn!(peer = %remote, "pairing queue full; dropping request");
+                    }
+                    return;
+                }
+
+                if is_blob {
+                    if let Err(err) = blob_protocol.accept(conn).await {
+                        tracing::debug!(%err, "blob protocol handler failed");
+                    }
+                    return;
+                }
+
+                if is_send {
+                    let (send, recv) = match conn.accept_bi().await {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            tracing::debug!(%err, "transfer offer stream never opened");
+                            return;
+                        }
+                    };
+                    let inbound = InboundOffer {
+                        node_id: remote.clone(),
+                        stream: Box::new(IrohStream {
+                            send,
+                            recv,
+                            _conn: Some(conn),
+                        }),
+                    };
+                    if offers_tx.try_send(inbound).is_err() {
+                        tracing::warn!(peer = %remote, "transfer offer queue full; dropping request");
                     }
                     return;
                 }
