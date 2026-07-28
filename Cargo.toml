@@ -5,6 +5,7 @@ members = [
     "crates/link-core",
     "crates/link-cli",
     "crates/link-daemon",
+    "crates/link-app",
 ]
 
 [workspace.package]

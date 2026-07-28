@@ -7,3 +7,6 @@ node_modules
 
 # Local UI draft (canonical UI is link-ui/)
 mnelink-ui.html
+
+# Tauri build output
+/crates/link-app/gen
