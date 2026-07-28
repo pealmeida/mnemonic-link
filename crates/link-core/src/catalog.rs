@@ -4,6 +4,7 @@
 //! same table, which is exactly why this is not a JSON stopgap: tombstones and
 //! TTLs would make late persistence a migration project.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -14,6 +15,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 pub struct Catalog {
     conn: Mutex<Connection>,
 }
+
+/// The newest vector clock observed for each origin device.
+pub type Summary = HashMap<String, u64>;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS entries (
@@ -43,7 +47,10 @@ impl Catalog {
         let conn = if in_memory {
             Connection::open_in_memory()?
         } else {
-            if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+            if let Some(parent) = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+            {
                 std::fs::create_dir_all(parent)?;
             }
             Connection::open(path).with_context(|| format!("opening {}", path.display()))?
@@ -134,6 +141,59 @@ impl Catalog {
         }
         Ok(out)
     }
+
+    /// Return the latest vector clock stored for each origin device.
+    pub fn summary(&self) -> Result<Summary> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT origin_device_id, MAX(vector_clock) FROM entries GROUP BY origin_device_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut summary = Summary::new();
+        for row in rows {
+            let (origin, clock) = row?;
+            summary.insert(origin, i64_to_u64(clock, "vector_clock")?);
+        }
+        Ok(summary)
+    }
+
+    /// Return entries whose origin clock is newer than the peer's summary.
+    pub fn entries_since(&self, have: &Summary) -> Result<Vec<MdceEntry>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT * FROM entries")?;
+        let rows = stmt.query_map([], |row| Ok(row_to_entry(row)))?;
+        let mut entries = Vec::new();
+        for row in rows {
+            let entry = row??;
+            if have.get(&entry.origin_device_id).copied().unwrap_or(0) < entry.vector_clock {
+                entries.push(entry);
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Mark an existing entry deleted while retaining its visibility policy.
+    pub fn tombstone(&self, scope: &str, key: &str, clock: u64, now: u64) -> Result<()> {
+        let mut entry = self
+            .get(scope, key)?
+            .ok_or_else(|| anyhow::anyhow!("cannot tombstone missing entry {scope}/{key}"))?;
+        entry.vector_clock = clock;
+        entry.modified_at = now;
+        entry.deleted = true;
+        self.upsert(&entry)
+    }
+
+    /// Remove entries whose configured TTL has elapsed.
+    pub fn sweep_expired(&self, now: u64) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let deleted = conn.execute(
+            "DELETE FROM entries WHERE ttl_seconds IS NOT NULL AND modified_at + ttl_seconds <= ?1",
+            params![u64_to_i64(now, "now")?],
+        )?;
+        Ok(deleted)
+    }
 }
 
 /// Decode one row. Column names must mirror `SCHEMA`.
@@ -162,7 +222,10 @@ fn row_to_entry(row: &rusqlite::Row<'_>) -> Result<MdceEntry> {
 }
 
 fn u64_to_i64(value: u64, field: &str) -> Result<i64> {
-    ensure!(value <= i64::MAX as u64, "{field} exceeds SQLite INTEGER range");
+    ensure!(
+        value <= i64::MAX as u64,
+        "{field} exceeds SQLite INTEGER range"
+    );
     Ok(value as i64)
 }
 
@@ -272,5 +335,81 @@ mod tests {
         assert!(a.get("mace/b", "from-b").unwrap().is_some());
         assert!(b.get("mace/a", "from-a").unwrap().is_some());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn summary_reports_the_highest_clock_per_origin() {
+        let c = catalog();
+        let mut a1 = entry("s", "k1", 3);
+        a1.origin_device_id = "dev-a".into();
+        let mut a2 = entry("s", "k2", 7);
+        a2.origin_device_id = "dev-a".into();
+        let mut b1 = entry("s", "k3", 2);
+        b1.origin_device_id = "dev-b".into();
+        for entry in [&a1, &a2, &b1] {
+            c.upsert(entry).unwrap();
+        }
+
+        let summary = c.summary().unwrap();
+        assert_eq!(summary.get("dev-a"), Some(&7));
+        assert_eq!(summary.get("dev-b"), Some(&2));
+    }
+
+    #[test]
+    fn entries_since_returns_only_what_the_peer_lacks() {
+        let c = catalog();
+        let mut a1 = entry("s", "k1", 3);
+        a1.origin_device_id = "dev-a".into();
+        let mut a2 = entry("s", "k2", 9);
+        a2.origin_device_id = "dev-a".into();
+        for entry in [&a1, &a2] {
+            c.upsert(entry).unwrap();
+        }
+
+        let mut have = Summary::new();
+        have.insert("dev-a".to_string(), 3);
+        let delta = c.entries_since(&have).unwrap();
+        assert_eq!(delta.len(), 1);
+        assert_eq!(delta[0].vector_clock, 9);
+    }
+
+    #[test]
+    fn entries_since_includes_origins_the_peer_has_never_seen() {
+        let c = catalog();
+        let mut b1 = entry("s", "k", 1);
+        b1.origin_device_id = "dev-new".into();
+        c.upsert(&b1).unwrap();
+        assert_eq!(c.entries_since(&Summary::new()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn sweep_removes_only_expired_entries() {
+        let c = catalog();
+        let mut live = entry("s", "live", 1);
+        live.modified_at = 1_000;
+        live.ttl_seconds = Some(500);
+        let mut dead = entry("s", "dead", 1);
+        dead.modified_at = 1_000;
+        dead.ttl_seconds = Some(10);
+        c.upsert(&live).unwrap();
+        c.upsert(&dead).unwrap();
+
+        assert_eq!(c.sweep_expired(1_100).unwrap(), 1);
+        assert!(c.get("s", "live").unwrap().is_some());
+        assert!(c.get("s", "dead").unwrap().is_none());
+    }
+
+    #[test]
+    fn tombstone_preserves_visibility() {
+        let c = catalog();
+        let mut private = entry("s", "secret", 1);
+        private.visibility = Visibility::Private;
+        c.upsert(&private).unwrap();
+
+        c.tombstone("s", "secret", 2, 100).unwrap();
+        let tombstone = c.get("s", "secret").unwrap().unwrap();
+        assert!(tombstone.deleted);
+        assert_eq!(tombstone.visibility, Visibility::Private);
+        assert_eq!(tombstone.vector_clock, 2);
     }
 }
