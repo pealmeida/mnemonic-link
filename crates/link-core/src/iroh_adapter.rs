@@ -150,6 +150,17 @@ impl IrohMesh {
     pub fn mesh_discovery(&self) -> MeshDiscovery {
         self.discovery.clone()
     }
+
+    /// The UDP port our QUIC endpoint bound. The beacon advertises this
+    /// alongside our tailnet address, so no port pinning is needed.
+    pub fn bound_quic_port(&self) -> Option<u16> {
+        let bound_sockets = self.endpoint.bound_sockets();
+        bound_sockets
+            .iter()
+            .find(|addr| addr.is_ipv4())
+            .or_else(|| bound_sockets.first())
+            .map(|addr| addr.port())
+    }
 }
 
 #[async_trait]
@@ -363,10 +374,14 @@ fn spawn_accept_loop(
 // ---------------------------------------------------------------------------
 
 /// Platform-neutral discovery bus fed by iroh's local-network discovery.
+type PeersBySource = HashMap<String, HashMap<DiscoverySource, Vec<String>>>;
+
 #[derive(Clone)]
 pub struct MeshDiscovery {
     tx: broadcast::Sender<DiscoveryEvent>,
-    known: Arc<RwLock<HashMap<String, PeerInfo>>>,
+    /// node id → (source → addresses). A device may be visible on the LAN
+    /// and the tailnet at once; losing one path must not hide the device.
+    known: Arc<RwLock<PeersBySource>>,
 }
 
 /// `AddressSink` over iroh's in-memory address lookup. The single place
@@ -410,15 +425,17 @@ impl AddressSink for MemorySink {
     }
 }
 
-/// mDNS re-announces continuously. Emit only on a real change, so consumers
-/// are not woken several times a second for identical state.
-fn should_emit(known: &mut HashMap<String, PeerInfo>, info: &PeerInfo) -> bool {
-    let mut next = info.clone();
-    next.addrs.sort();
-    match known.get(&next.node_id) {
-        Some(prev) if prev.addrs == next.addrs => false,
+/// Record one source's view of a peer. Returns `true` only when that
+/// source's addresses actually changed, so a peer re-announcing identical
+/// state does not wake consumers several times a second.
+fn merge_source(known: &mut PeersBySource, info: &PeerInfo) -> bool {
+    let mut addrs = info.addrs.clone();
+    addrs.sort();
+    let by_source = known.entry(info.node_id.clone()).or_default();
+    match by_source.get(&info.source) {
+        Some(prev) if *prev == addrs => false,
         _ => {
-            known.insert(next.node_id.clone(), next);
+            by_source.insert(info.source, addrs);
             true
         }
     }
@@ -433,31 +450,49 @@ impl MeshDiscovery {
         }
     }
 
-    /// Record a peer learned from a tailnet beacon. Reuses `should_emit`,
-    /// so an unchanged peer does not wake consumers on every sweep.
-    pub async fn record_tailnet_peer(&self, info: PeerInfo) {
+    /// Record a peer as seen by one discovery source.
+    pub async fn record_peer(&self, info: PeerInfo) {
         let mut guard = self.known.write().await;
-        let emit = should_emit(&mut guard, &info);
+        let emit = merge_source(&mut guard, &info);
         drop(guard);
         if emit {
             let _ = self.tx.send(DiscoveryEvent::Seen(info));
         }
     }
 
-    /// Drop a peer we can no longer see.
-    pub async fn expire_peer(&self, node_id: &str) {
-        let removed = self.known.write().await.remove(node_id).is_some();
-        if removed {
+    /// Convenience wrapper for the tailnet bridge.
+    pub async fn record_tailnet_peer(&self, info: PeerInfo) {
+        self.record_peer(info).await;
+    }
+
+    /// Drop one source's view of a peer. The peer only expires — and only
+    /// emits `Expired` — once no source can still see it.
+    pub async fn expire_from(&self, node_id: &str, source: DiscoverySource) {
+        let mut guard = self.known.write().await;
+        let Some(by_source) = guard.get_mut(node_id) else {
+            return;
+        };
+        by_source.remove(&source);
+        let gone = by_source.is_empty();
+        if gone {
+            guard.remove(node_id);
+        }
+        drop(guard);
+        if gone {
             let _ = self.tx.send(DiscoveryEvent::Expired {
                 node_id: node_id.to_string(),
             });
         }
     }
 
+    /// Withdraw the tailnet's view of a peer.
+    pub async fn expire_peer(&self, node_id: &str) {
+        self.expire_from(node_id, DiscoverySource::Tailnet).await;
+    }
+
     /// Bridge iroh's discovery stream into `DiscoveryEvent`s.
     fn spawn_ingest(&self, mdns: MdnsAddressLookup) {
-        let tx = self.tx.clone();
-        let known = self.known.clone();
+        let discovery = self.clone();
         tokio::spawn(async move {
             use futures::StreamExt;
             let mut stream = mdns.subscribe().await;
@@ -473,17 +508,11 @@ impl MeshDiscovery {
                             addrs,
                             source: DiscoverySource::Mdns,
                         };
-                        let mut guard = known.write().await;
-                        let emit = should_emit(&mut guard, &info);
-                        drop(guard);
-                        if emit {
-                            let _ = tx.send(DiscoveryEvent::Seen(info));
-                        }
+                        discovery.record_peer(info).await;
                     }
                     MdnsDiscoveryEvent::Expired { endpoint_id } => {
                         let node_id = endpoint_id.to_string();
-                        known.write().await.remove(&node_id);
-                        let _ = tx.send(DiscoveryEvent::Expired { node_id });
+                        discovery.expire_from(&node_id, DiscoverySource::Mdns).await;
                     }
                     _ => {}
                 }
@@ -499,7 +528,28 @@ impl Discovery for MeshDiscovery {
     }
 
     async fn current_peers(&self) -> Vec<PeerInfo> {
-        let mut v: Vec<_> = self.known.read().await.values().cloned().collect();
+        let guard = self.known.read().await;
+        let mut v: Vec<PeerInfo> = guard
+            .iter()
+            .map(|(node_id, by_source)| {
+                let mut addrs: Vec<String> = by_source.values().flatten().cloned().collect();
+                addrs.sort();
+                addrs.dedup();
+                // Mdns < Manual < Tailnet in directness.
+                let source = if by_source.contains_key(&DiscoverySource::Mdns) {
+                    DiscoverySource::Mdns
+                } else if by_source.contains_key(&DiscoverySource::Manual) {
+                    DiscoverySource::Manual
+                } else {
+                    DiscoverySource::Tailnet
+                };
+                PeerInfo {
+                    node_id: node_id.clone(),
+                    addrs,
+                    source,
+                }
+            })
+            .collect();
         v.sort_by(|a, b| a.node_id.cmp(&b.node_id));
         v
     }
@@ -614,15 +664,15 @@ mod tests {
     #[test]
     fn an_unchanged_announcement_is_not_re_emitted() {
         let mut known = HashMap::new();
-        assert!(should_emit(&mut known, &peer(&["1.2.3.4:1"])));
-        assert!(!should_emit(&mut known, &peer(&["1.2.3.4:1"])));
+        assert!(merge_source(&mut known, &peer(&["1.2.3.4:1"])));
+        assert!(!merge_source(&mut known, &peer(&["1.2.3.4:1"])));
     }
 
     #[test]
     fn a_changed_address_set_is_re_emitted() {
         let mut known = HashMap::new();
-        assert!(should_emit(&mut known, &peer(&["1.2.3.4:1"])));
-        assert!(should_emit(&mut known, &peer(&["1.2.3.4:1", "5.6.7.8:2"])));
+        assert!(merge_source(&mut known, &peer(&["1.2.3.4:1"])));
+        assert!(merge_source(&mut known, &peer(&["1.2.3.4:1", "5.6.7.8:2"])));
     }
 
     #[test]
@@ -677,6 +727,79 @@ mod tests {
         };
         assert_eq!(node_id, "peer-a");
         assert!(discovery.current_peers().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_peer_on_both_paths_survives_losing_one() {
+        let discovery = MeshDiscovery::new();
+        let mut events = discovery.subscribe();
+
+        discovery
+            .record_peer(PeerInfo {
+                node_id: "peer-a".into(),
+                addrs: vec!["192.168.1.5:41641".into()],
+                source: DiscoverySource::Mdns,
+            })
+            .await;
+        let _ = events.recv().await.unwrap();
+
+        discovery
+            .record_peer(PeerInfo {
+                node_id: "peer-a".into(),
+                addrs: vec!["100.64.0.7:41641".into()],
+                source: DiscoverySource::Tailnet,
+            })
+            .await;
+        let _ = events.recv().await.unwrap();
+
+        let peers = discovery.current_peers().await;
+        assert_eq!(peers.len(), 1, "two sources are still one device");
+        assert_eq!(peers[0].addrs.len(), 2, "both paths are offered to the dialler");
+
+        discovery
+            .expire_from("peer-a", DiscoverySource::Mdns)
+            .await;
+        let peers = discovery.current_peers().await;
+        assert_eq!(peers.len(), 1, "still reachable over the tailnet");
+        assert_eq!(peers[0].addrs, vec!["100.64.0.7:41641".to_string()]);
+
+        discovery
+            .expire_from("peer-a", DiscoverySource::Tailnet)
+            .await;
+        assert!(discovery.current_peers().await.is_empty());
+        let DiscoveryEvent::Expired { node_id } = events.recv().await.unwrap() else {
+            panic!("expected Expired once the last path went away");
+        };
+        assert_eq!(node_id, "peer-a");
+    }
+
+    #[tokio::test]
+    async fn re_announcing_one_path_does_not_churn_the_other() {
+        let discovery = MeshDiscovery::new();
+        let mut events = discovery.subscribe();
+
+        let lan = PeerInfo {
+            node_id: "peer-a".into(),
+            addrs: vec!["192.168.1.5:41641".into()],
+            source: DiscoverySource::Mdns,
+        };
+        let tailnet = PeerInfo {
+            node_id: "peer-a".into(),
+            addrs: vec!["100.64.0.7:41641".into()],
+            source: DiscoverySource::Tailnet,
+        };
+
+        discovery.record_peer(lan.clone()).await;
+        let _ = events.recv().await.unwrap();
+        discovery.record_peer(tailnet.clone()).await;
+        let _ = events.recv().await.unwrap();
+
+        discovery.record_peer(lan).await;
+        discovery.record_peer(tailnet).await;
+        assert!(
+            events.try_recv().is_err(),
+            "unchanged state on either path must not emit"
+        );
     }
 
     #[test]
