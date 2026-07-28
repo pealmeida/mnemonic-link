@@ -186,3 +186,39 @@ discipline. Neither limitation should be lifted casually.
 shares nothing, and `vault_status` reports how many such folders exist. A
 fail-closed default nobody can see is indistinguishable from a broken
 connector, which is how users end up disabling safety features.
+
+## ADR-12 — Pairing consent belongs to the daemon, not to a flag
+**Status:** accepted for M7.
+
+Until M7 the daemon answered every inbound pairing request with a constant:
+the value of `--insecure-auto-accept-pairing`, which defaults to false. The
+only working pairing path in the shipped product was therefore the one
+labelled "INSECURE DEMO MODE… never on a real device". Two ordinary daemons
+could not pair at all. This was found during the first macOS ↔ Windows
+acceptance run; the two-node demo had masked it, because `demo.sh` always
+starts Node B with that flag.
+
+The cause was structural rather than an oversight: `pairing::respond` took a
+synchronous `confirm` callback inside a 30-second handshake timeout, so
+there was no way to await a human from inside it.
+
+Consent callbacks are now async and the handshake budget is 120 seconds,
+which is a person comparing fingerprints rather than a network round trip.
+Inbound requests park in a queue the loopback API resolves, and the daemon
+logs the fingerprint and the exact command to run — so a headless daemon is
+pairable without a UI, which matters because the daemon is the deployment
+target and the Tauri shell is optional.
+
+Consequences:
+
+- A stalled peer occupies one task for two minutes instead of thirty
+  seconds. Acceptable: pairing is rare and each connection is independent.
+- Every exit path in the queue resolves to a `bool`. A request that never
+  woke would leak a task and leave the peer holding a connection against its
+  own deadline.
+- `--insecure-auto-accept-pairing` still short-circuits the queue, so the
+  demo and the two-node suites are unaffected. It is now one way to answer
+  the prompt rather than the only way.
+- The fingerprint is what the user compares; the alias is decoration. The
+  CLI listing prints the fingerprint first and says to compare it against
+  the other device, because a device may call itself anything.

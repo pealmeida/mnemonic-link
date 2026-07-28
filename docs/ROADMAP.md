@@ -119,6 +119,24 @@ unclassified folders produce no entry at all, frontmatter can lower but
 never raise a note's visibility, and the mutation test on the unclassified
 default fails when that default is flipped.
 
+## M7 — Pairing consent & acceptance gaps
+
+Defects found during the first macOS ↔ Windows acceptance run.
+
+- Async pairing consent; inbound requests wait for a human (ADR-12).
+- `link pairing pending | accept | deny`, so a headless daemon is pairable.
+- Settings persist, so enabling the tailnet bridge survives a restart.
+- `PeerView.source` and an honest discovery log, so "found via tailnet" is
+  distinguishable from "found on the LAN".
+- `link tailnet enable` acts on the running daemon instead of a throwaway
+  node it then discards.
+
+**Accepted when:** two daemons on different physical networks, neither using
+`--insecure-auto-accept-pairing`, pair after the user compares fingerprints
+and accepts on the receiving device; a file transfers between them; the
+receiving device shows the peer with source `tailnet`; and the bridge is
+still enabled after both daemons restart.
+
 ## Out of scope for v1
 
 - **Obsidian integration.** No plugin, and no supported flow for connecting

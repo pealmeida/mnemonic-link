@@ -123,7 +123,21 @@ struct PeerView {
     kind: &'static str,
     paired: bool,
     online: bool,
+    /// How this peer was found, or "unknown" when it is paired but offline.
+    source: &'static str,
     rtt: Option<u64>,
+}
+
+/// Convert a discovery path into the stable API/log label.
+///
+/// This is public because the package binary imports `link_daemon` as a
+/// separate crate; `pub(crate)` would be inaccessible from `main.rs`.
+pub fn source_name(source: link_types::DiscoverySource) -> &'static str {
+    match source {
+        link_types::DiscoverySource::Mdns => "lan",
+        link_types::DiscoverySource::Manual => "manual",
+        link_types::DiscoverySource::Tailnet => "tailnet",
+    }
 }
 
 #[derive(Serialize)]
@@ -319,6 +333,11 @@ async fn list_peers(State(state): State<ApiState>) -> Json<Vec<PeerView>> {
                 kind: "desktop",
                 paired: trusted.contains_key(&node_id),
                 online: discovered.contains_key(&node_id),
+                // An offline trusted device was not discovered on the LAN.
+                source: discovered
+                    .get(&node_id)
+                    .map(|peer| source_name(peer.source))
+                    .unwrap_or("unknown"),
                 rtt: None,
                 node_id,
             })
@@ -640,6 +659,15 @@ mod tests {
         assert!(!scope_is_pushable("vault/finance/q3"));
         assert!(!scope_is_pushable("vaultish/nope"));
         assert!(!scope_is_pushable("../escape"));
+    }
+
+    #[test]
+    fn every_discovery_source_has_a_name() {
+        use link_types::DiscoverySource;
+
+        assert_eq!(source_name(DiscoverySource::Mdns), "lan");
+        assert_eq!(source_name(DiscoverySource::Manual), "manual");
+        assert_eq!(source_name(DiscoverySource::Tailnet), "tailnet");
     }
 
     #[test]

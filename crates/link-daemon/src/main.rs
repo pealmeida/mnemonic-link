@@ -267,7 +267,12 @@ async fn main() -> Result<()> {
             _ = tokio::signal::ctrl_c() => break,
             ev = events.recv() => if let Ok(DiscoveryEvent::Seen(p)) = ev {
                 let trusted = node.trust.is_trusted(&p.node_id);
-                tracing::info!(peer = %p.node_id, trusted, "peer on LAN");
+                tracing::info!(
+                    peer = %p.node_id,
+                    trusted,
+                    via = api::source_name(p.source),
+                    "peer discovered"
+                );
                 ui_events.emit(events::UiEvent::Peers);
             },
             api = &mut api_task => {

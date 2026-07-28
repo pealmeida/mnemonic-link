@@ -16,7 +16,6 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use link_core::discovery::DiscoveryEvent;
-use link_core::tailnet::TailnetAvailability;
 use link_core::transport::MeshTransport;
 use link_core::{Config, LinkNode};
 use link_types::DiscoverySource;
@@ -325,35 +324,51 @@ async fn main() -> Result<()> {
             }
         },
         Command::Tailnet { action } => {
-            let node = LinkNode::start(config).await?;
             match action {
-                TailnetAction::Status => match node.tailnet.availability().await {
-                    TailnetAvailability::NotInstalled => {
-                        println!("Tailscale is not installed on this device.");
-                        println!("Install it from https://tailscale.com/download to reach devices on other networks.");
+                TailnetAction::Status => {
+                    let body = daemon_request("GET", "/v1/ui/tailnet_status", None)?;
+                    let status: serde_json::Value =
+                        serde_json::from_str(&body).context("parsing tailnet status")?;
+                    let state = status["availability"]["state"].as_str().unwrap_or("?");
+                    let enabled = status["enabled"].as_bool().unwrap_or(false);
+                    match state {
+                        "not-installed" => {
+                            println!("Tailscale is not installed on this device.");
+                            println!("Install it from https://tailscale.com/download to reach devices on other networks.");
+                        }
+                        "inactive" => {
+                            let reason = status["availability"]["reason"]
+                                .as_str()
+                                .unwrap_or("unknown");
+                            println!("Tailscale is installed but not ready ({reason}).");
+                            println!("Run `tailscale up` and log in, then try again.");
+                        }
+                        _ => {
+                            let peers = status["availability"]["peers"].as_u64().unwrap_or(0);
+                            println!(
+                                "Tailscale is running with {peers} online device(s). Bridge is {}.",
+                                if enabled { "ON" } else { "OFF" }
+                            );
+                        }
                     }
-                    TailnetAvailability::Inactive { reason } => {
-                        println!("Tailscale is installed but not ready ({reason}).");
-                        println!("Run `tailscale up` and log in, then try again.");
-                    }
-                    TailnetAvailability::Available { peers } => {
-                        let on = node.tailnet.is_enabled().await;
-                        println!(
-                            "Tailscale is running with {peers} online device(s). Bridge is {}.",
-                            if on { "ON" } else { "OFF" }
-                        );
-                    }
-                },
+                }
                 TailnetAction::Enable => {
-                    node.tailnet.enable().await?;
+                    daemon_request(
+                        "POST",
+                        "/v1/ui/set_setting",
+                        Some(r#"{"key":"tailnet_enabled","value":true}"#),
+                    )?;
                     println!("Tailnet bridge enabled. Peers on your tailnet will appear in `link peers`.");
                 }
                 TailnetAction::Disable => {
-                    node.tailnet.disable().await;
+                    daemon_request(
+                        "POST",
+                        "/v1/ui/set_setting",
+                        Some(r#"{"key":"tailnet_enabled","value":false}"#),
+                    )?;
                     println!("Tailnet bridge disabled.");
                 }
             }
-            node.shutdown().await?;
         }
     }
 

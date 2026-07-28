@@ -17,7 +17,7 @@ at `http://127.0.0.1:9482/`.
 | Command | Args | HTTP route | Returns |
 |---|---|---|---|
 | `get_identity` | — | `GET /v1/ui/get_identity` | `{ node_id, fingerprint, alias, kind, data_dir, api, version }` |
-| `list_peers` | — | `GET /v1/ui/list_peers` | `[{ node_id, fingerprint, alias, kind, paired, online, rtt }]` |
+| `list_peers` | — | `GET /v1/ui/list_peers` | `[{ node_id, fingerprint, alias, kind, paired, online, source, rtt }]` |
 | `list_providers` | — | `GET /v1/ui/list_providers` | `[{ provider_id, name, collections }]` |
 | `query_catalog` | `{ scope }` | `GET /v1/ui/query_catalog?scope=` | `[MdceEntryView]` (`scope=*` is all entries) |
 | `list_grants` | — | `GET /v1/ui/list_grants` | `[]` until M3-full |
@@ -29,6 +29,8 @@ at `http://127.0.0.1:9482/`.
 | `send_payload` | `{ payload: { name, text }, targets: [node_id] }` | `POST /v1/ui/send_payload` | transfer id; browser-file upload is not in v0.1 |
 | `push_context` | `{ scope, key, text }` | `POST /v1/ui/push_context` | — |
 | `respond_consent` | `{ requestId, decision }` | `POST /v1/ui/respond_consent` | `501` until M3-full |
+| `pending_pairings` | — | `GET /v1/ui/pending_pairings` | pending pairing requests |
+| `respond_pairing` | `{ nodeId, accept }` | `POST /v1/ui/respond_pairing` | `200`, or `404` if no request is waiting |
 
 `kind` is one of `laptop` / `desktop` / `phone` — presentation only, not a
 protocol concept. `decision` is `once` / `always` / `deny`.
@@ -43,6 +45,27 @@ protocol concept. `decision` is `once` / `always` / `deny`.
 carrying Tailscale's own backend state, e.g. `NeedsLogin`), or `available`
 (with `peers`, the count of online tailnet devices — not the count running
 MneLINK, which is only known after a sweep).
+
+### `GET /v1/ui/pending_pairings`
+
+```json
+[{ "node_id": "2270ced9…", "fingerprint": "2270-ced9-a83c",
+   "alias": "Windows PC", "requested_at": 1785276549 }]
+```
+
+Show the **fingerprint** most prominently and tell the user to compare it
+against the other device's screen. `alias` is whatever the requesting device
+called itself and is not verified.
+
+### `POST /v1/ui/respond_pairing`
+
+`{"nodeId": "...", "accept": true}` → 200. Returns 404 when no request is
+waiting for that device, which usually means the handshake timed out.
+
+### `PeerView.source`
+
+`list_peers` entries now carry `source`: `"lan"`, `"tailnet"`, `"manual"`,
+or `"unknown"` for a paired device not currently visible on any path.
 
 ### `GET /v1/ui/vault_status`
 
