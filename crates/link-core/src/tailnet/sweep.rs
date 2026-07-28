@@ -124,13 +124,21 @@ impl SweepState {
         outcomes
     }
 
-    /// Withdraw every address this sweep published. Called when the bridge
-    /// is disabled, so a disabled bridge leaves nothing dialable behind.
-    pub fn retract_all(&mut self) {
-        for id in self.misses.keys() {
+    /// Withdraw every address this sweep published, returning the peers
+    /// withdrawn. Called when the bridge is disabled, so a disabled bridge
+    /// leaves nothing dialable behind.
+    ///
+    /// The returned ids matter: withdrawing an address makes a peer
+    /// unreachable, but the device list only learns that from an `Expired`
+    /// event. Without them a disabled bridge leaves peers on screen that
+    /// nothing can dial.
+    pub fn retract_all(&mut self) -> Vec<String> {
+        let retracted: Vec<String> = self.misses.keys().cloned().collect();
+        for id in &retracted {
             self.sink.retract(id);
         }
         self.misses.clear();
+        retracted
     }
 }
 
@@ -260,11 +268,14 @@ mod tests {
         state.sweep_once(&view_pointing_at(&beacon)).await;
         assert!(sink.retracted.lock().unwrap().is_empty());
 
-        state.retract_all();
+        // The returned ids let the caller emit Expired events, so the
+        // device list stops showing peers nothing can dial any more.
+        let retracted = state.retract_all();
+        assert_eq!(retracted, vec!["peer-a".to_string()]);
         assert_eq!(sink.retracted.lock().unwrap().as_slice(), ["peer-a"]);
 
         // Idempotent: a second call must not double-retract.
-        state.retract_all();
+        assert!(state.retract_all().is_empty());
         assert_eq!(sink.retracted.lock().unwrap().len(), 1);
     }
 

@@ -187,7 +187,15 @@ impl TailnetBridge {
         let was_running = self.running.lock().await.take().is_some();
         // Withdraw regardless of `was_running`: a disabled bridge must leave
         // nothing dialable behind, even if `enable` failed part-way.
-        self.state.lock().await.retract_all();
+        let retracted = self.state.lock().await.retract_all();
+        // Tell consumers too. Withdrawing the address makes a peer
+        // unreachable; without these events the device list keeps showing
+        // devices that nothing can dial any more.
+        if let Some(f) = self.on_outcome.lock().await.as_ref() {
+            for node_id in retracted {
+                f(SweepOutcome::Expired(node_id));
+            }
+        }
         if was_running {
             tracing::info!("tailnet bridge disabled");
         }
