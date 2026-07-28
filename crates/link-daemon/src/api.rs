@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Response};
 use axum::Json;
 use link_core::identity::fingerprint_of_str;
 use link_core::transport::MeshTransport;
@@ -135,6 +135,7 @@ pub fn router(state: ApiState) -> axum::Router {
     use axum::routing::{get, post};
 
     axum::Router::new()
+        .route("/", axum::routing::get(serve_ui))
         .route("/v1/context/push", post(push_context))
         .route("/v1/events", axum::routing::get(next_event))
         .route("/v1/ui/get_identity", get(get_identity))
@@ -151,6 +152,10 @@ pub fn router(state: ApiState) -> axum::Router {
         .route("/v1/ui/push_context", post(push_context))
         .route("/v1/ui/respond_consent", post(not_implemented))
         .with_state(state)
+}
+
+async fn serve_ui() -> Html<&'static str> {
+    Html(include_str!("../../../link-ui/index.html"))
 }
 
 pub async fn serve(state: ApiState) -> Result<()> {

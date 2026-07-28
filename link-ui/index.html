@@ -1242,7 +1242,82 @@ function tauriBridge() {
   };
 }
 
-const bridge = IS_TAURI ? tauriBridge() : mockBridge;
+const API = "http://127.0.0.1:9482";
+
+async function probeDaemon() {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 1000);
+  try {
+    const response = await fetch(API + "/v1/ui/get_identity", { signal: controller.signal });
+    return response.ok;
+  } catch (_) {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function httpBridge() {
+  let polling = false;
+  const request = async (path, options) => {
+    const response = await fetch(API + path, options);
+    if (!response.ok) throw new Error(path + " failed (HTTP " + response.status + ")");
+    if (response.status === 204) return undefined;
+    return response.json();
+  };
+  const bridge = {
+    mode: "daemon",
+    status: "connecting",
+    getIdentity:  () => request("/v1/ui/get_identity"),
+    getPeers:     () => request("/v1/ui/list_peers"),
+    getProviders: () => request("/v1/ui/list_providers"),
+    getCatalog:   () => request("/v1/ui/query_catalog?scope=*"),
+    getGrants:    () => request("/v1/ui/list_grants"),
+    getSettings:  () => request("/v1/ui/get_settings"),
+    setSetting:   (key, value) => request("/v1/ui/set_setting", json({ key: key, value: value })),
+    pair:         (nodeId, alias) => request("/v1/ui/pair_device", json({ nodeId: nodeId, alias: alias })),
+    unpair:       (nodeId) => request("/v1/ui/unpair_device", json({ nodeId: nodeId })),
+    revokeGrant:  (fingerprint, scope) => request("/v1/ui/revoke_grant", json({ fingerprint: fingerprint, scope: scope })),
+    send:         (payload, targets) => request("/v1/ui/send_payload", json({ payload: payload, targets: targets.map(t => t.node_id) })),
+    pushContext:  (scope, key, text) => request("/v1/ui/push_context", json({ scope: scope, key: key, text: text })),
+    respondConsent: (req, decision) => request("/v1/ui/respond_consent", json({ requestId: req.id, decision: decision })),
+  };
+
+  function json(body) {
+    return { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) };
+  }
+
+  function beginPolling() {
+    if (polling) return;
+    polling = true;
+    bridge.status = "polling updates";
+    setInterval(() => {
+      emit("peers", null);
+      emit("catalog", null);
+      emit("grants", null);
+    }, 5000);
+  }
+
+  // The MVP's dependency-locked Axum build has no WebSocket feature. Try the
+  // contract endpoint first, then visibly degrade to the same five-second
+  // polling path used after a dropped socket.
+  try {
+    const socket = new WebSocket(API.replace("http", "ws") + "/v1/events");
+    socket.onopen = () => { bridge.status = "live updates"; };
+    socket.onmessage = event => {
+      const frame = JSON.parse(event.data);
+      const name = String(frame.event || "").replace("link://", "");
+      emit(name, frame.payload || null);
+    };
+    socket.onclose = beginPolling;
+    socket.onerror = () => socket.close();
+  } catch (_) {
+    beginPolling();
+  }
+  return bridge;
+}
+
+let bridge = mockBridge;
 
 /* =====================================================================
    STATE + NAVIGATION
@@ -1497,7 +1572,8 @@ function renderSettings() {
       '<div class="field-help">mDNS on the local subnet. No internet relay.</div></div>' +
       '<span class="tag" data-v="safe">local only</span></div>';
 
-  $("#about-line").textContent = "UI shell " + (id.version || "0.1.0") + " \u00b7 " + bridge.mode + " mode";
+  $("#about-line").textContent = "UI shell " + (id.version || "0.1.0") + " \u00b7 " + bridge.mode + " mode" +
+    (bridge.status ? " \u00b7 " + bridge.status : "");
   $("#mock-section").hidden = bridge.mode !== "mock";
 }
 
@@ -1941,6 +2017,7 @@ function mockConsent() {
   $$("#theme-seg button").forEach(b =>
     b.setAttribute("aria-pressed", String(b.dataset.themeSet === document.documentElement.dataset.theme)));
 
+  bridge = IS_TAURI ? tauriBridge() : await probeDaemon() ? httpBridge() : mockBridge;
   await refresh();
   go("share");
 
