@@ -270,6 +270,20 @@ button, input, select { font: inherit; color: inherit; }
   border-radius: var(--r-lg);
 }
 
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 15px;
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.card-head h2 {
+  margin: 0;
+  font-size: 14.5px;
+}
+
 .stack { display: flex; flex-direction: column; gap: 10px; }
 
 .row {
@@ -885,6 +899,14 @@ html[data-theme="light"] .btn-key { color: #fff; }
         <div class="eyebrow" style="margin-top:22px">Local network</div>
         <div class="radar" id="radar"></div>
 
+        <section class="panel" id="pending-pairing-card" hidden>
+          <div class="card-head">
+            <h2>Pairing requests</h2>
+            <span class="tag" data-v="mesh-locked">action needed</span>
+          </div>
+          <div id="pending-pairing-list"></div>
+        </section>
+
         <div class="eyebrow">Paired <em id="paired-count"></em></div>
         <div class="panel" id="paired-list"></div>
 
@@ -934,6 +956,9 @@ html[data-theme="light"] .btn-key { color: #fff; }
 
         <div class="eyebrow">Sync</div>
         <div class="panel" id="sync-panel"></div>
+
+        <div class="eyebrow">Tailnet</div>
+        <div class="panel" id="tailnet-setting"></div>
 
         <div class="eyebrow">Consent grants <em id="grant-count"></em></div>
         <div class="panel" id="grants"></div>
@@ -1120,6 +1145,7 @@ const MOCK = {
     { node_id: "d5rt8yu2ip6oa4sf1gh9jk3lz7xc0vb5nm8qw2er4ty6ui0op3as5df7gh", fingerprint: "d5rt-8yu2-ip6o", alias: "Workstation GPU", kind: "desktop", paired: true,  online: true,  rtt: 4 },
     { node_id: "m9nb4vc7xz2la5ks8jd1hg6fp3ow0iu5yt7re2wq4mn6bv8cx0zl3ka5sj", fingerprint: "m9nb-4vc7-xz2l", alias: "Pixel 8 Pro",     kind: "phone",   paired: false, online: true,  rtt: null },
   ],
+  pendingPairings: [],
   providers: [
     {
       provider_id: "sovereign-vault", name: "Sovereign Vault", online: true,
@@ -1155,6 +1181,8 @@ const mockBridge = {
   getCatalog: async () => MOCK.catalog.slice().sort((a, b) => b.modified_at - a.modified_at),
   getGrants: async () => MOCK.grants.slice(),
   getSettings: async () => Object.assign({}, MOCK.settings),
+  getPendingPairings: async () => (MOCK.pendingPairings || []).slice(),
+  getTailnetStatus: () => Promise.resolve({ availability: { state: "available", peers: 2 }, enabled: !!MOCK.settings.tailnet_enabled }),
 
   setSetting: async (key, value) => { MOCK.settings[key] = value; return value; },
 
@@ -1168,6 +1196,15 @@ const mockBridge = {
   unpair: async (nodeId) => {
     const p = MOCK.peers.find(x => x.node_id === nodeId);
     if (p) p.paired = false;
+    emit("peers", null);
+  },
+
+  respondPairing: async (nodeId, accept) => {
+    MOCK.pendingPairings = (MOCK.pendingPairings || []).filter(p => p.node_id !== nodeId);
+    if (accept) {
+      const p = MOCK.peers.find(x => x.node_id === nodeId);
+      if (p) p.paired = true;
+    }
     emit("peers", null);
   },
 
@@ -1232,8 +1269,13 @@ function tauriBridge() {
     getCatalog:   () => invoke("query_catalog", { scope: "*" }),
     getGrants:    () => invoke("list_grants"),
     getSettings:  () => invoke("get_settings"),
+    getTailnetStatus: () => invoke("tailnet_status"),
     setSetting:   (key, value) => invoke("set_setting", { key: key, value: value }),
     pair:         (nodeId, alias) => invoke("pair_device", { nodeId: nodeId, alias: alias }),
+    // Unused while the shell loads the daemon-served UI, but kept in step so
+    // the bridges cannot silently diverge.
+    getPendingPairings: () => invoke("pending_pairings"),
+    respondPairing: (nodeId, accept) => invoke("respond_pairing", { nodeId: nodeId, accept: accept }),
     unpair:       (nodeId) => invoke("unpair_device", { nodeId: nodeId }),
     revokeGrant:  (fingerprint, scope) => invoke("revoke_grant", { fingerprint: fingerprint, scope: scope }),
     send:         (payload, targets) => invoke("send_payload", { payload: payload, targets: targets.map(t => t.node_id) }),
@@ -1274,8 +1316,11 @@ function httpBridge() {
     getCatalog:   () => request("/v1/ui/query_catalog?scope=*"),
     getGrants:    () => request("/v1/ui/list_grants"),
     getSettings:  () => request("/v1/ui/get_settings"),
+    getTailnetStatus: () => request("/v1/ui/tailnet_status"),
     setSetting:   (key, value) => request("/v1/ui/set_setting", json({ key: key, value: value })),
     pair:         (nodeId, alias) => request("/v1/ui/pair_device", json({ nodeId: nodeId, alias: alias })),
+    getPendingPairings: () => request("/v1/ui/pending_pairings"),
+    respondPairing: (nodeId, accept) => request("/v1/ui/respond_pairing", json({ nodeId: nodeId, accept: accept })),
     unpair:       (nodeId) => request("/v1/ui/unpair_device", json({ nodeId: nodeId })),
     revokeGrant:  (fingerprint, scope) => request("/v1/ui/revoke_grant", json({ fingerprint: fingerprint, scope: scope })),
     send:         (payload, targets) => request("/v1/ui/send_payload", json({ payload: payload, targets: targets.map(t => t.node_id) })),
@@ -1330,6 +1375,8 @@ const state = {
   catalog: [],
   grants: [],
   settings: {},
+  pendingPairings: [],
+  tailnet: null,
   transfers: {},   // node_id -> percent, for the live transfer sheet
 };
 
@@ -1435,6 +1482,23 @@ function renderDevices() {
 }
 
 function renderMesh() {
+  const pending = state.pendingPairings || [];
+  const card = $("#pending-pairing-card");
+  card.hidden = pending.length === 0;
+  $("#pending-pairing-list").innerHTML = pending.map(p =>
+    '<div class="row">' +
+      '<div class="glyph" style="--accent: var(--lock)">' + icon("shield", 19) + "</div>" +
+      '<div class="row-main">' +
+        '<div class="row-title">A device wants to pair</div>' +
+        '<div style="margin-top:6px">' + fpChip(p.fingerprint, true) + "</div>" +
+        '<div class="row-sub" style="margin-top:6px">Compare this fingerprint with the other device before accepting. ' +
+          'It calls itself &ldquo;' + esc(p.alias) + '&rdquo;, which nothing verifies.</div>' +
+      "</div>" +
+      '<button class="btn btn-quiet" data-pair-deny="' + esc(p.node_id) + '">Deny</button>' +
+      '<button class="btn" data-pair-accept="' + esc(p.node_id) + '">Accept</button>' +
+    "</div>"
+  ).join("");
+
   const paired = state.peers.filter(p => p.paired);
   const others = state.peers.filter(p => !p.paired);
 
@@ -1546,6 +1610,31 @@ function renderSettings() {
     switchField("sync_catalog", "Sync the catalog", "Keep the index of what exists in step across paired devices.", s.sync_catalog) +
     switchField("watch_folder", "Watch ~/context_exchange/", "Register files agents drop there.", s.watch_folder) +
     switchField("auto_accept_safe", "Accept safe items without asking", "Locked items always ask, whatever this is set to.", s.auto_accept_safe);
+
+  const t = state.tailnet;
+  const tailnet = $("#tailnet-setting");
+  if (!t) {
+    tailnet.innerHTML = "";
+  } else if (t.availability.state === "not-installed") {
+    tailnet.innerHTML = '<div class="row"><div class="row-main">' +
+      '<div class="row-title">Reach devices on other networks</div>' +
+      '<div class="row-sub">Tailscale is not installed on this device.</div>' +
+      "</div></div>";
+  } else if (t.availability.state === "inactive") {
+    tailnet.innerHTML = '<div class="row"><div class="row-main">' +
+      '<div class="row-title">Reach devices on other networks</div>' +
+      '<div class="row-sub">Tailscale is installed but not ready (' + esc(t.availability.reason) + '). ' +
+      "Run <code>tailscale up</code> and log in.</div>" +
+      "</div></div>";
+  } else {
+    tailnet.innerHTML = '<div class="row"><div class="row-main">' +
+      '<div class="row-title">Reach devices on other networks</div>' +
+      '<div class="row-sub">' + esc(t.availability.peers) + " device(s) on your tailnet. " +
+      "Pairing is still required — being on your tailnet grants nothing by itself.</div>" +
+      "</div>" +
+      '<button class="btn" data-tailnet="' + (t.enabled ? "off" : "on") + '">' +
+      (t.enabled ? "Turn off" : "Turn on") + "</button></div>";
+  }
 
   $("#grant-count").textContent = state.grants.length + " active";
 
@@ -1868,6 +1957,29 @@ document.addEventListener("click", async e => {
   const pair = e.target.closest("[data-pair]");
   if (pair) return startPairing(pair.dataset.pair);
 
+  const accept = e.target.closest("[data-pair-accept]");
+  if (accept) {
+    const id = accept.getAttribute("data-pair-accept");
+    accept.disabled = true;
+    try {
+      await bridge.respondPairing(id, true);
+    } catch (err) {
+      // A lapsed request is the common failure: the peer gave up while
+      // the user was deciding. Say so rather than failing silently.
+      accept.disabled = false;
+      toast("That request has expired — ask the other device to try again.");
+    }
+    await refresh();
+    return;
+  }
+
+  const deny = e.target.closest("[data-pair-deny]");
+  if (deny) {
+    await bridge.respondPairing(deny.getAttribute("data-pair-deny"), false);
+    await refresh();
+    return;
+  }
+
   const unpair = e.target.closest("[data-unpair]");
   if (unpair) {
     await bridge.unpair(unpair.dataset.unpair);
@@ -1881,6 +1993,20 @@ document.addEventListener("click", async e => {
     await bridge.revokeGrant(parts[0], parts[1]);
     toast("Grant revoked");
     return refresh();
+  }
+
+  const tn = e.target.closest("[data-tailnet]");
+  if (tn) {
+    const turnOn = tn.getAttribute("data-tailnet") === "on";
+    tn.disabled = true;
+    try {
+      await bridge.setSetting("tailnet_enabled", turnOn);
+    } catch (err) {
+      tn.disabled = false;
+      toast("Could not change the tailnet bridge — is Tailscale running?");
+    }
+    await refresh();
+    return;
   }
 
   const toggle = e.target.closest("[data-toggle]");
@@ -1986,6 +2112,8 @@ async function refresh() {
   const r = await Promise.all([
     bridge.getIdentity(), bridge.getPeers(), bridge.getProviders(),
     bridge.getCatalog(), bridge.getGrants(), bridge.getSettings(),
+    bridge.getPendingPairings(),
+    bridge.getTailnetStatus(),
   ]);
   state.identity  = r[0];
   state.peers     = r[1];
@@ -1993,6 +2121,8 @@ async function refresh() {
   state.catalog   = r[3];
   state.grants    = r[4];
   state.settings  = r[5];
+  state.pendingPairings = r[6] || [];
+  state.tailnet = r[7];
   renderAll();
 }
 

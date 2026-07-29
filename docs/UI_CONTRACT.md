@@ -32,6 +32,25 @@ at `http://127.0.0.1:9482/`.
 | `pending_pairings` | — | `GET /v1/ui/pending_pairings` | pending pairing requests |
 | `respond_pairing` | `{ nodeId, accept }` | `POST /v1/ui/respond_pairing` | `200`, or `404` if no request is waiting |
 
+## What the UI consumes
+
+The front end calls `pending_pairings`, `respond_pairing` and
+`tailnet_status` as of M8, alongside the original set.
+
+`vault_status` is deliberately **not** consumed: M6 is descoped from v1, and
+surfacing it would advertise a feature that is not shipping.
+
+### Showing a pairing request
+
+The **fingerprint** must be the most prominent element, with wording telling
+the user to compare it against the other device. The alias is unverified —
+on the test tailnet a Windows PC announced itself as `"This Mac"` — so show
+it only with that caveat, never as identification.
+
+A request can lapse while the user is deciding: the handshake budget is 120
+seconds. `respond_pairing` then returns 404, which the UI reports as expired
+rather than failing silently.
+
 `kind` is one of `laptop` / `desktop` / `phone` — presentation only, not a
 protocol concept. `decision` is `once` / `always` / `deny`.
 
@@ -75,9 +94,9 @@ or `"unknown"` for a paired device not currently visible on any path.
 ```
 
 `unclassified_*` is the important part. Those notes are **not shared** and
-never reach the catalog. Surface this prominently: a user who sees an empty
-catalog with no explanation will reasonably conclude the connector is
-broken.
+never reach the catalog. This daemon endpoint is deliberately not consumed
+by the v1 UI: M6 is descoped, so surfacing it would advertise a feature that
+is not shipping.
 
 ### `tailnet_enabled` setting
 

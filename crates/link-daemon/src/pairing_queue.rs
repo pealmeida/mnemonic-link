@@ -9,6 +9,7 @@
 //! deadline, and a caller that never wakes leaks a task.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
@@ -28,6 +29,9 @@ pub struct PendingPairing {
 }
 
 struct Waiting {
+    /// Distinguishes this attempt from a later retry by the same peer, so
+    /// cleanup never removes someone else's entry.
+    ticket: u64,
     info: PendingPairing,
     responder: oneshot::Sender<bool>,
 }
@@ -36,6 +40,30 @@ struct Waiting {
 #[derive(Clone, Default)]
 pub struct PairingQueue {
     inner: Arc<Mutex<HashMap<String, Waiting>>>,
+    next_ticket: Arc<AtomicU64>,
+}
+
+/// Removes its entry when dropped — including when the caller's future is
+/// cancelled by the handshake timeout. Without this a lapsed request stays
+/// in the listing forever, answerable in appearance only.
+struct Ticket {
+    inner: Arc<Mutex<HashMap<String, Waiting>>>,
+    node_id: String,
+    ticket: u64,
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        let mut guard = self.inner.lock().expect("poisoned");
+        // Only remove our own attempt. A retry that superseded us owns the
+        // slot now and must survive our cleanup.
+        if guard
+            .get(&self.node_id)
+            .is_some_and(|w| w.ticket == self.ticket)
+        {
+            guard.remove(&self.node_id);
+        }
+    }
 }
 
 impl PairingQueue {
@@ -56,18 +84,26 @@ impl PairingQueue {
     pub async fn request(&self, info: PendingPairing) -> bool {
         let (tx, rx) = oneshot::channel();
         let node_id = info.node_id.clone();
+        let ticket = self.next_ticket.fetch_add(1, Ordering::Relaxed);
         {
             let mut guard = self.inner.lock().expect("poisoned");
             // A retry replaces the earlier attempt. The superseded sender is
             // dropped here, which wakes its waiter with an Err below.
             guard.insert(
-                node_id,
+                node_id.clone(),
                 Waiting {
+                    ticket,
                     info,
                     responder: tx,
                 },
             );
         }
+        // Dropped on every exit path, including cancellation.
+        let _cleanup = Ticket {
+            inner: self.inner.clone(),
+            node_id,
+            ticket,
+        };
         // A dropped sender means superseded or cancelled: refuse, never hang.
         rx.await.unwrap_or(false)
     }
@@ -220,5 +256,62 @@ mod tests {
             !waiter.await.unwrap(),
             "cancellation must refuse, never hang"
         );
+    }
+
+    /// When the handshake times out, `pairing::respond` drops the future that
+    /// is awaiting our answer. The entry must go with it — otherwise the user
+    /// sees a request they can "accept" to no effect, because the peer that
+    /// asked is long gone.
+    #[tokio::test]
+    async fn a_lapsed_request_leaves_no_ghost() {
+        let q = PairingQueue::new();
+        {
+            let fut = q.request(info("peer-a"));
+            tokio::pin!(fut);
+            // Poll once so the entry registers, without letting it resolve.
+            tokio::select! {
+                _ = &mut fut => panic!("nothing answered it, so it must not resolve"),
+                _ = tokio::time::sleep(Duration::from_millis(60)) => {}
+            }
+            assert_eq!(q.pending().len(), 1, "visible while genuinely waiting");
+        } // the handshake timed out: the future is dropped here
+
+        assert!(
+            q.pending().is_empty(),
+            "a lapsed request must not linger in the listing"
+        );
+        assert!(
+            !q.resolve("peer-a", true),
+            "and must not report itself as answerable"
+        );
+    }
+
+    /// Cleanup must not eat a newer request from the same peer. A device that
+    /// retries after a timeout should still be answerable.
+    #[tokio::test]
+    async fn cleanup_does_not_remove_a_newer_request_from_the_same_peer() {
+        let q = PairingQueue::new();
+        {
+            let first = q.request(info("peer-b"));
+            tokio::pin!(first);
+            tokio::select! {
+                _ = &mut first => panic!("must not resolve"),
+                _ = tokio::time::sleep(Duration::from_millis(60)) => {}
+            }
+        } // first lapses
+
+        let second = {
+            let q = q.clone();
+            tokio::spawn(async move { q.request(info("peer-b")).await })
+        };
+        for _ in 0..50 {
+            if !q.pending().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(q.pending().len(), 1, "the retry is waiting");
+        assert!(q.resolve("peer-b", true), "and can still be answered");
+        assert!(second.await.unwrap());
     }
 }
